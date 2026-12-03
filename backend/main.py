@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import lru_cache
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
-import smtplib
 import sqlite3
+import threading
 import time
-from email.message import EmailMessage
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit
 
 import psycopg
 from psycopg.rows import dict_row
@@ -22,7 +26,8 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, ValidationError, field_validator
+from backend import sarvam
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -30,15 +35,25 @@ load_dotenv(BASE_DIR.parent / ".env")
 DB_PATH = Path(os.getenv("PAHUNCH_DB", BASE_DIR / "data" / "pahunch.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 JWT_SECRET = os.getenv("PAHUNCH_JWT_SECRET", "development-only-change-me")
-SMTP_EMAIL = os.getenv("PAHUNCH_SMTP_EMAIL", "").strip()
-SMTP_APP_PASSWORD = os.getenv("PAHUNCH_SMTP_APP_PASSWORD", "").replace(" ", "")
-PUBLIC_APP_URL = os.getenv("PAHUNCH_PUBLIC_URL", "http://localhost:5173").rstrip("/")
-TRANSLATION_CATALOG = json.loads((BASE_DIR / "translations.json").read_text(encoding="utf-8"))
+SARVAM_API_KEY = os.getenv("PAHUNCH_SARVAM_API_KEY", "").strip()
 TOKEN_TTL_HOURS = 12
 SCHEME_CACHE_TTL = 30
+SCHEME_SOURCE_CHECK_INTERVAL_HOURS = int(os.getenv("PAHUNCH_SCHEME_CHECK_INTERVAL_HOURS", "168"))
+SCHEME_FEED_CHECK_INTERVAL_HOURS = int(os.getenv("PAHUNCH_SCHEME_FEED_CHECK_INTERVAL_HOURS", "24"))
+SCHEME_EXPIRY_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
+SCHEME_DISCOVERY_MAX_FEEDS = 10
+DEFAULT_PIB_FEED_ID = "pib-press-releases-hi"
+DEFAULT_PIB_FEED_URL = "https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=2&Regid=3&reg=48"
 INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
 _scheme_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _request_counts: dict[str, tuple[int, float]] = {}
+_scheme_monitor_stop = threading.Event()
+_scheme_monitor_thread: threading.Thread | None = None
+_scheme_feed_stop = threading.Event()
+_scheme_feed_thread: threading.Thread | None = None
+_scheme_expiry_stop = threading.Event()
+_scheme_expiry_thread: threading.Thread | None = None
+_logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Pahunch API",
@@ -214,6 +229,91 @@ def seed_national_schemes(db: DatabaseConnection) -> None:
             "UPDATE schemes SET catalog_source = 'national_catalog' WHERE id = ?",
             (scheme["id"],),
         )
+    db.execute(
+        """UPDATE schemes SET documents = ?, last_verified_at = ?
+        WHERE id = ? AND source_url = ? AND documents = ?""",
+        (
+            json.dumps([
+                "Portal detail: registered consumer mobile number for OTP verification",
+                "Portal detail: electricity distribution company/utility consumer account number",
+                "Portal detail: consumer name, email, service address, state, district, and PIN code",
+            ]),
+            "2026-11-26",
+            "pm-surya-ghar",
+            "https://pmsuryaghar.gov.in/",
+            json.dumps(["Confirm current requirements on the official application portal"]),
+        ),
+    )
+    db.execute(
+        """UPDATE schemes SET documents = ?, min_age = 18, genders = ?, source_url = ?,
+        last_verified_at = ?, eligibility_notes = ?
+        WHERE id = ? AND source_url = ? AND documents = ?""",
+        (
+            json.dumps([
+                "PMUY application/KYC form in the standard format, with recent photograph and signature",
+                "Applicant's Aadhaar card (proof of identity)",
+                "Aadhaar cards of all adult family members listed in the ration card or family-composition document",
+                "Current-address proof; Aadhaar may be used if it shows the same address, otherwise provide an approved proof of address",
+                "Applicant's bank details with a passbook copy or cancelled cheque",
+                "Latest ration card, or the state-portal family-details printout where accepted",
+                "Government-issued family-composition document if a ration card is unavailable or does not show the family",
+                "Signed PMUY deprivation declaration in the prescribed format",
+                "For migrant applicants: prescribed self-declaration for address proof and family composition",
+            ]),
+            json.dumps(["female"]),
+            "https://pmuy.gov.in/faq.html",
+            "2026-11-26",
+            "The official FAQ specifies an adult woman from a poor household, with no LPG connection already held by a family member. Household composition and deprivation rules are not represented by Pahunch's profile fields; verify current official criteria.",
+            "pm-ujjwala",
+            "https://pmuy.gov.in/index.aspx",
+            json.dumps(["Confirm current requirements with the official portal or LPG distributor"]),
+        ),
+    )
+    db.execute(
+        """UPDATE schemes SET documents = ?, min_age = 18, source_url = ?,
+        last_verified_at = ?, eligibility_notes = ?
+        WHERE id = ? AND source_url = ? AND documents = ?""",
+        (
+            json.dumps([
+                "Aadhaar card",
+                "Mobile number for registration",
+                "Bank account details",
+                "Ration card",
+                "If there is no ration card: Aadhaar cards of all family members",
+                "Additional documents or information requested by the Ministry of MSME",
+            ]),
+            "https://pmvishwakarma.gov.in/Home/FAQ",
+            "2026-11-26",
+            "The official FAQ limits eligibility to 18 specified traditional trades and includes self-employment, family, government-service, and prior-loan conditions not represented by Pahunch's profile fields. Verify current official rules.",
+            "pm-vishwakarma",
+            "https://pmvishwakarma.gov.in/",
+            json.dumps(["Confirm current requirements on the official portal or authorized registration channel"]),
+        ),
+    )
+
+
+def seed_default_discovery_feed(db: DatabaseConnection) -> None:
+    seed_key = "default_pib_feed_seeded"
+    if db.execute("SELECT value FROM app_settings WHERE key = ?", (seed_key,)).fetchone():
+        return
+    feed_count = db.execute(
+        "SELECT COUNT(*) AS count FROM scheme_discovery_feeds"
+    ).fetchone()["count"]
+    if feed_count < SCHEME_DISCOVERY_MAX_FEEDS:
+        db.execute(
+            """INSERT INTO scheme_discovery_feeds(id, name, feed_url)
+            VALUES (?, ?, ?) ON CONFLICT DO NOTHING""",
+            (
+                DEFAULT_PIB_FEED_ID,
+                "PIB General Press Releases (Hindi)",
+                DEFAULT_PIB_FEED_URL,
+            ),
+        )
+    db.execute(
+        """INSERT INTO app_settings(key, value) VALUES (?, ?)
+        ON CONFLICT DO NOTHING""",
+        (seed_key, "1"),
+    )
 
 
 def initialize_database() -> None:
@@ -234,13 +334,6 @@ def initialize_database() -> None:
                 password_hash TEXT NOT NULL,
                 full_name TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'citizen' CHECK(role IN ('citizen', 'admin')),
-                email_verified INTEGER NOT NULL DEFAULT 0,
-                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS email_verification_tokens (
-                token_hash TEXT PRIMARY KEY,
-                user_id {'BIGINT' if DATABASE_URL else 'INTEGER'} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                expires_at TIMESTAMP WITHOUT TIME ZONE NOT NULL,
                 created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS profiles (
@@ -292,6 +385,26 @@ def initialize_database() -> None:
                 after_data TEXT NOT NULL DEFAULT '{{}}',
                 created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS scheme_source_checks (
+                scheme_id TEXT PRIMARY KEY REFERENCES schemes(id) ON DELETE CASCADE,
+                content_hash TEXT NOT NULL DEFAULT '',
+                last_checked_at TEXT,
+                http_status INTEGER,
+                last_error TEXT NOT NULL DEFAULT '',
+                changed_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS scheme_discovery_feeds (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                feed_url TEXT NOT NULL UNIQUE,
+                last_checked_at TEXT,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS volunteer_applications (
                 user_id {'BIGINT' if DATABASE_URL else 'INTEGER'} PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
                 message TEXT NOT NULL DEFAULT '',
@@ -311,14 +424,21 @@ def initialize_database() -> None:
                 created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS help_messages (
+                id {integer_primary_key},
+                help_request_id {'BIGINT' if DATABASE_URL else 'INTEGER'} NOT NULL REFERENCES help_requests(id) ON DELETE CASCADE,
+                sender_user_id {'BIGINT' if DATABASE_URL else 'INTEGER'} NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+                message TEXT NOT NULL,
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             CREATE INDEX IF NOT EXISTS idx_schemes_category ON schemes(category);
             CREATE INDEX IF NOT EXISTS idx_help_requests_status ON help_requests(status, claimed_by);
+            CREATE INDEX IF NOT EXISTS idx_help_messages_request ON help_messages(help_request_id, id);
         """
         for statement in schema.split(";"):
             if statement.strip():
                 db.execute(statement)
         if DATABASE_URL:
-            db.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified INTEGER NOT NULL DEFAULT 1")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT ''")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS last_verified_at TEXT NOT NULL DEFAULT ''")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS application_status TEXT NOT NULL DEFAULT 'not_stated'")
@@ -333,9 +453,6 @@ def initialize_database() -> None:
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP")
         else:
-            user_columns = {column["name"] for column in db.execute("PRAGMA table_info(users)").fetchall()}
-            if "email_verified" not in user_columns:
-                db.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(schemes)").fetchall()}
             if "source_url" not in columns:
                 db.execute("ALTER TABLE schemes ADD COLUMN source_url TEXT NOT NULL DEFAULT ''")
@@ -375,9 +492,11 @@ def initialize_database() -> None:
                 ("https://www.mudra.org.in/", "pm-mudra"),
             ],
         )
-        db.execute("UPDATE schemes SET status = 'published' WHERE status IN ('', 'draft') AND is_sample_data = 1")
+        db.execute(
+            """UPDATE schemes SET status = 'draft', approved_at = NULL, last_verified_at = ''
+            WHERE is_sample_data = 1 AND status = 'published' AND approved_by IS NULL"""
+        )
         if db.execute("SELECT COUNT(*) AS count FROM schemes").fetchone()["count"] == 0:
-            today = datetime.now(timezone.utc).date().isoformat()
             db.executemany(
                 """INSERT INTO schemes
                 (id, name, department, category, summary, benefit, max_income, min_age, max_age,
@@ -387,30 +506,31 @@ def initialize_database() -> None:
                     ("pm-kisan", "PM-KISAN Samman Nidhi", "Ministry of Agriculture", "Agriculture",
                      "Income support for eligible landholding farmer families.", "₹6,000 per year", None, 18, None,
                      "[]", "[]", "[]", json.dumps(["Aadhaar card", "Land ownership records", "Bank passbook"]),
-                     None, 1, "https://pmkisan.gov.in/", today, 1, "published"),
+                     None, 1, "https://pmkisan.gov.in/", "", 1, "draft"),
                     ("ayushman-bharat", "Ayushman Bharat PM-JAY", "Ministry of Health", "Healthcare",
                      "Cashless hospital cover for eligible families at empanelled hospitals.", "Health cover up to ₹5 lakh per family", 300000, 0, None,
                      "[]", "[]", "[]", json.dumps(["Aadhaar card", "Ration card", "Income certificate"]),
-                     None, 1, "https://pmjay.gov.in/", today, 1, "published"),
+                     None, 1, "https://pmjay.gov.in/", "", 1, "draft"),
                     ("pm-awas-urban", "PM Awas Yojana – Urban 2.0", "Ministry of Housing", "Housing",
                      "Support to eligible urban families seeking a pucca home.", "Housing assistance up to ₹2.5 lakh", 900000, 18, None,
                      "[]", "[]", "[]", json.dumps(["Aadhaar card", "Income certificate", "Proof of no pucca house"]),
-                     None, 1, "https://pmay-urban.gov.in/", today, 1, "published"),
+                     None, 1, "https://pmay-urban.gov.in/", "", 1, "draft"),
                     ("sukanya-samriddhi", "Sukanya Samriddhi Yojana", "Ministry of Finance", "Education",
                      "Long-term savings account for the future of a girl child under 10.", "Tax-saving savings account with competitive interest", None, 0, 10,
                      "[]", "[]", json.dumps(["female"]), json.dumps(["Girl child's birth certificate", "Parent/guardian Aadhaar", "Address proof"]),
-                     None, 0, "https://www.indiapost.gov.in/", today, 1, "published"),
+                     None, 0, "https://www.indiapost.gov.in/", "", 1, "draft"),
                     ("national-scholarship", "National Scholarship Portal", "Ministry of Education", "Education",
                      "A single-window portal for central and state student scholarships.", "Scholarship support varies by programme", 250000, 16, 30,
                      "[]", "[]", "[]", json.dumps(["Previous-year marksheet", "Income certificate", "Bank account details", "Aadhaar card"]),
-                     None, 0, "https://scholarships.gov.in/", today, 1, "published"),
+                     None, 0, "https://scholarships.gov.in/", "", 1, "draft"),
                     ("pm-mudra", "Pradhan Mantri MUDRA Yojana", "Ministry of Finance", "Business",
                      "Loans for small businesses and micro-enterprises through lending institutions.", "Collateral-free business loans up to ₹20 lakh", None, 18, None,
                      "[]", "[]", "[]", json.dumps(["Business plan", "Identity proof", "Address proof", "Bank statements"]),
-                     None, 0, "https://www.mudra.org.in/", today, 1, "published"),
+                     None, 0, "https://www.mudra.org.in/", "", 1, "draft"),
                 ],
             )
         seed_national_schemes(db)
+        seed_default_discovery_feed(db)
         demo = db.execute("SELECT id FROM users WHERE email = ?", ("demo@pahunch.in",)).fetchone()
         if not DATABASE_URL and not demo:
             cursor = db.execute(
@@ -421,13 +541,132 @@ def initialize_database() -> None:
                 "INSERT INTO profiles(user_id, age, annual_income, state, category, gender) VALUES (?, ?, ?, ?, ?, ?)",
                 (cursor.fetchone()["id"], 24, 240000, "Uttar Pradesh", "General", "male"),
             )
-        if not DATABASE_URL:
-            db.execute("UPDATE users SET email_verified = 1 WHERE email = ?", ("demo@pahunch.in",))
+def expire_due_schemes(today: date | None = None) -> int:
+    current_date = (today or date.today()).isoformat()
+    with connect_db() as db:
+        expired = db.execute(
+            "SELECT id FROM schemes WHERE status = 'published' AND deadline IS NOT NULL AND deadline < ?",
+            (current_date,),
+        ).fetchall()
+        if not expired:
+            return 0
+        db.execute(
+            """UPDATE schemes SET status = 'inactive', application_status = 'closed',
+            updated_at = CURRENT_TIMESTAMP
+            WHERE status = 'published' AND deadline IS NOT NULL AND deadline < ?""",
+            (current_date,),
+        )
+    _scheme_cache.clear()
+    _logger.info("Archived %d schemes whose application deadline passed", len(expired))
+    return len(expired)
+
+
+def _run_scheme_expiry_scheduler() -> None:
+    while not _scheme_expiry_stop.is_set():
+        try:
+            expire_due_schemes()
+        except (sqlite3.Error, psycopg.Error):
+            _logger.exception("Scheduled scheme expiry check could not update the database")
+        if _scheme_expiry_stop.wait(SCHEME_EXPIRY_CHECK_INTERVAL_SECONDS):
+            return
 
 
 @app.on_event("startup")
 def on_startup() -> None:
     initialize_database()
+    _scheme_expiry_stop.clear()
+    global _scheme_expiry_thread
+    _scheme_expiry_thread = threading.Thread(
+        target=_run_scheme_expiry_scheduler,
+        name="pahunch-scheme-expiry-scheduler",
+        daemon=True,
+    )
+    _scheme_expiry_thread.start()
+    if SCHEME_SOURCE_CHECK_INTERVAL_HOURS > 0:
+        _scheme_monitor_stop.clear()
+        global _scheme_monitor_thread
+        _scheme_monitor_thread = threading.Thread(
+            target=_run_scheme_source_monitor,
+            name="pahunch-scheme-source-monitor",
+            daemon=True,
+        )
+        _scheme_monitor_thread.start()
+    if SCHEME_FEED_CHECK_INTERVAL_HOURS > 0:
+        _scheme_feed_stop.clear()
+        global _scheme_feed_thread
+        _scheme_feed_thread = threading.Thread(
+            target=_run_scheme_feed_discovery_scheduler,
+            name="pahunch-scheme-feed-discovery",
+            daemon=True,
+        )
+        _scheme_feed_thread.start()
+
+
+def _run_scheme_source_monitor() -> None:
+    if _scheme_monitor_stop.wait(60):
+        return
+    from backend.scheme_source_monitor import SourceCheckBusy, check_sources
+
+    while not _scheme_monitor_stop.is_set():
+        try:
+            result = check_sources()
+        except SourceCheckBusy:
+            _logger.info("Skipped scheduled scheme source check because another check is running")
+        except (sqlite3.Error, psycopg.Error):
+            _logger.exception("Scheduled scheme source check could not update the database")
+        else:
+            _logger.info(
+                "Scheduled scheme source check completed: %d checked, %d changed, %d errors",
+                result["checked"],
+                result["changed"],
+                result["errors"],
+            )
+        if _scheme_monitor_stop.wait(SCHEME_SOURCE_CHECK_INTERVAL_HOURS * 3600):
+            return
+
+
+def _run_scheme_feed_discovery_scheduler() -> None:
+    if _scheme_feed_stop.wait(60):
+        return
+    from backend.scheme_feed_discovery import scan_discovery_feeds
+
+    while not _scheme_feed_stop.is_set():
+        try:
+            discovery = scan_discovery_feeds()
+        except RuntimeError:
+            _logger.info("Skipped scheduled official-feed scan because another scan is running")
+        except (sqlite3.Error, psycopg.Error):
+            _logger.exception("Scheduled official-feed scan could not update the database")
+        else:
+            _logger.info(
+                "Scheduled official-feed scan completed: %d feeds, %d candidates, %d errors",
+                discovery["feeds_checked"],
+                discovery["imported"],
+                discovery["errors"],
+            )
+        if _scheme_feed_stop.wait(SCHEME_FEED_CHECK_INTERVAL_HOURS * 3600):
+            return
+
+
+@app.on_event("shutdown")
+def stop_scheme_source_monitor() -> None:
+    _scheme_monitor_stop.set()
+    if _scheme_monitor_thread:
+        _scheme_monitor_thread.join(timeout=2)
+
+
+@app.on_event("shutdown")
+def stop_scheme_feed_scheduler() -> None:
+    _scheme_feed_stop.set()
+    if _scheme_feed_thread:
+        _scheme_feed_thread.join(timeout=2)
+
+
+@app.on_event("shutdown")
+def stop_scheme_expiry_scheduler() -> None:
+    _scheme_expiry_stop.set()
+    if _scheme_expiry_thread:
+        _scheme_expiry_thread.join(timeout=2)
 
 
 @app.middleware("http")
@@ -548,9 +787,80 @@ def eligibility_reasons(scheme: dict[str, Any], profile: dict[str, Any]) -> list
             reasons.append("Add your gender to check this scheme's criteria.")
         elif profile["gender"].lower() not in scheme["genders"]:
             reasons.append("This scheme is not available for the selected gender.")
+    return reasons
+
+
+def eligibility_status(scheme: dict[str, Any], profile: dict[str, Any]) -> str:
+    reasons = eligibility_reasons(scheme, profile)
+    if any(not reason.startswith("Add your ") for reason in reasons):
+        return "not_eligible"
+    has_profile_criteria = any(
+        scheme.get(field) not in (None, "", [])
+        for field in ("min_age", "max_age", "max_income", "states", "categories", "genders")
+    )
+    if reasons or scheme.get("eligibility_notes") or not has_profile_criteria:
+        return "possibly_eligible"
+    return "eligible"
+
+
+def matched_eligibility_criteria(scheme: dict[str, Any], profile: dict[str, Any]) -> list[str]:
+    matches: list[str] = []
+    age = profile.get("age")
+    if (
+        age is not None
+        and (scheme.get("min_age") is not None or scheme.get("max_age") is not None)
+        and (scheme.get("min_age") is None or age >= scheme["min_age"])
+        and (scheme.get("max_age") is None or age <= scheme["max_age"])
+    ):
+        matches.append("age")
+    income = profile.get("annual_income")
+    if (
+        income is not None
+        and scheme.get("max_income") is not None
+        and income <= scheme["max_income"]
+    ):
+        matches.append("annual_income")
+    if (
+        profile.get("state")
+        and scheme.get("states")
+        and profile["state"] in scheme["states"]
+    ):
+        matches.append("state")
+    if (
+        profile.get("category")
+        and scheme.get("categories")
+        and profile["category"] in scheme["categories"]
+    ):
+        matches.append("category")
+    if (
+        profile.get("gender")
+        and scheme.get("genders")
+        and profile["gender"].lower() in scheme["genders"]
+    ):
+        matches.append("gender")
+    return matches
+
+
+def assessed_scheme(scheme: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    reasons = eligibility_reasons(scheme, profile)
     if scheme.get("eligibility_notes"):
         reasons.append(scheme["eligibility_notes"])
-    return reasons
+    has_profile_criteria = any(
+        scheme.get(field) not in (None, "", [])
+        for field in ("min_age", "max_age", "max_income", "states", "categories", "genders")
+    )
+    if not has_profile_criteria and not scheme.get("eligibility_notes"):
+        reasons.append("Verified profile-based eligibility criteria are not available for this scheme.")
+    status = eligibility_status(scheme, profile)
+    matched_criteria = matched_eligibility_criteria(scheme, profile)
+    return {
+        **scheme,
+        "eligible": status == "eligible",
+        "eligibility_status": status,
+        "eligibility_reasons": reasons,
+        "eligibility_matches": matched_criteria,
+        "potential_match": status != "not_eligible" and bool(matched_criteria),
+    }
 
 
 class RegisterInput(BaseModel):
@@ -564,10 +874,6 @@ class LoginInput(BaseModel):
     password: str
 
 
-class VerifyEmailInput(BaseModel):
-    token: str = Field(min_length=32, max_length=200)
-
-
 class ProfileInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     age: int = Field(ge=0, le=120)
@@ -577,9 +883,57 @@ class ProfileInput(BaseModel):
     gender: str = Field(default="", max_length=30)
 
 
+class ProfilePatchInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    age: int | None = Field(default=None, ge=0, le=120)
+    annual_income: int | None = Field(default=None, ge=0, le=100_000_000)
+    state: str | None = Field(default=None, min_length=2, max_length=80)
+    category: str | None = Field(default=None, max_length=40)
+    gender: str | None = Field(default=None, max_length=30)
+
+
+class TranslationInput(BaseModel):
+    language: str = Field(pattern="^(hi|pa)$")
+    texts: list[str] = Field(min_length=1, max_length=30)
+
+    @field_validator("texts")
+    @classmethod
+    def validate_texts(cls, texts: list[str]) -> list[str]:
+        if any(not text.strip() or len(text) > 500 for text in texts):
+            raise ValueError("Each translation must contain 1 to 500 characters.")
+        if sum(len(text) for text in texts) > 6000:
+            raise ValueError("The total translation text is too long.")
+        return texts
+
+
+class AssistantProfileUpdates(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    age: int | None = Field(default=None, ge=0, le=120)
+    annual_income: int | None = Field(default=None, ge=0, le=100_000_000)
+    state: str | None = Field(default=None, min_length=2, max_length=80)
+    category: str | None = Field(default=None, max_length=40)
+    gender: str | None = Field(default=None, max_length=30)
+
+
+class AssistantResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reply: str = Field(min_length=1, max_length=1800)
+    profile_updates: AssistantProfileUpdates | None = None
+    offer_volunteer_help: bool
+
+
+class AssistantTurn(BaseModel):
+    role: str = Field(pattern="^(user|assistant)$")
+    text: str = Field(min_length=1, max_length=1000)
+
+
 class AssistantInput(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
-    language: str = Field(default="en", pattern="^(en|hi|pa|him)$")
+    language: str = Field(default="en", pattern="^(en|hi|pa)$")
+    conversation: list[AssistantTurn] = Field(default_factory=list, max_length=8)
+    cloud_processing_consent: bool = False
 
 
 class ReviewInput(BaseModel):
@@ -599,6 +953,11 @@ class HelpRequestInput(BaseModel):
     scheme_id: str = Field(min_length=1, max_length=100)
     message: str = Field(min_length=5, max_length=1000)
     contact_consent: bool
+
+
+class HelpMessageInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=2000)
 
 
 class SchemeInput(BaseModel):
@@ -625,12 +984,40 @@ class SchemeInput(BaseModel):
     is_sample_data: bool = False
 
 
+class SchemeImportItem(SchemeInput):
+    id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]{0,99}$")
+
+
+class SchemeImportInput(BaseModel):
+    items: list[SchemeImportItem] = Field(min_length=1, max_length=100)
+
+
+class SchemeDiscoveryFeedInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=2, max_length=100)
+    feed_url: str = Field(min_length=12, max_length=500)
+
+
 def validate_scheme_input(payload: SchemeInput) -> dict[str, Any]:
     if payload.min_age is not None and payload.max_age is not None and payload.min_age > payload.max_age:
         raise HTTPException(status_code=422, detail="Minimum age cannot exceed maximum age")
-    if not payload.source_url.startswith("https://"):
+    try:
+        parsed_url = urlsplit(payload.source_url)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="Scheme source URL is invalid") from error
+    if (
+        parsed_url.scheme.lower() != "https"
+        or not parsed_url.hostname
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+    ):
         raise HTTPException(status_code=422, detail="Scheme source URL must use HTTPS")
-    last_verified_at = payload.last_verified_at or datetime.now(timezone.utc).date().isoformat()
+    for field_name, value in (("deadline", payload.deadline), ("last_verified_at", payload.last_verified_at)):
+        if value:
+            try:
+                date.fromisoformat(value)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=f"{field_name} must be a valid calendar date") from error
     return {
         **payload.model_dump(exclude={"states", "categories", "genders", "documents", "last_verified_at", "is_sample_data"}),
         "states": json.dumps(payload.states),
@@ -638,11 +1025,50 @@ def validate_scheme_input(payload: SchemeInput) -> dict[str, Any]:
         "genders": json.dumps([gender.lower() for gender in payload.genders]),
         "documents": json.dumps(payload.documents),
         "featured": int(payload.featured),
-        "last_verified_at": last_verified_at,
+        "last_verified_at": "",
         "application_status": payload.application_status,
         "window_notes": payload.window_notes,
         "is_sample_data": int(payload.is_sample_data),
     }
+
+
+def insert_scheme_record(
+    db: DatabaseConnection,
+    scheme_id: str,
+    scheme: dict[str, Any],
+    catalog_source: str,
+) -> dict[str, Any]:
+    record = {
+        **scheme,
+        "id": scheme_id,
+        "status": "draft",
+        "approval_notes": (
+            "Imported from a dataset; requires administrator review."
+            if catalog_source == "dataset_import"
+            else (
+                "Discovered in an official announcement feed. Verify the scheme details, "
+                "eligibility, benefit, application dates, documents, and application URL before publishing."
+                if catalog_source == "official_feed"
+                else ""
+            )
+        ),
+        "approved_by": None,
+        "approved_at": None,
+        "catalog_source": catalog_source,
+    }
+    columns = (
+        "id", "name", "department", "category", "summary", "benefit", "max_income",
+        "min_age", "max_age", "states", "categories", "genders", "documents",
+        "deadline", "featured", "source_url", "last_verified_at", "application_status",
+        "window_notes", "eligibility_notes", "is_sample_data", "status", "approval_notes",
+        "approved_by", "approved_at", "catalog_source",
+    )
+    placeholders = ", ".join("?" for _ in columns)
+    db.execute(
+        f"INSERT INTO schemes ({', '.join(columns)}) VALUES ({placeholders})",
+        tuple(record[column] for column in columns),
+    )
+    return scheme_dict(db.execute("SELECT * FROM schemes WHERE id = ?", (scheme_id,)).fetchone())
 
 
 @app.get("/api/v1/health")
@@ -655,89 +1081,67 @@ def health() -> dict[str, str]:
     }
 
 
-@app.get("/api/v1/translations/{language}")
-def get_translations(language: str) -> dict[str, Any]:
-    if language == "en":
-        return {"language": language, "ui": {}, "categories": {}, "schemes": {}}
-    catalogs = TRANSLATION_CATALOG["languages"]
-    if language not in catalogs:
-        raise HTTPException(status_code=404, detail="Unsupported language")
-    requested = catalogs[language]
-    hindi = catalogs["hi"]
+@lru_cache(maxsize=4096)
+def _translate_cached(text: str, language: str) -> str:
+    if not SARVAM_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Dynamic translations require PAHUNCH_SARVAM_API_KEY in the backend environment.",
+        )
+    try:
+        return sarvam.translate_text(text, language, SARVAM_API_KEY)
+    except sarvam.SarvamServiceError as error:
+        _logger.warning("Sarvam translation failed: %s", error)
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/v1/translations/translate")
+def translate_texts(payload: TranslationInput) -> dict[str, Any]:
+    unique_texts = list(dict.fromkeys(payload.texts))
+
+    if not SARVAM_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Dynamic translations require PAHUNCH_SARVAM_API_KEY in the backend environment.",
+        )
+
+    def translate_one(text: str) -> tuple[str, str | None]:
+        try:
+            return text, _translate_cached(text, payload.language)
+        except HTTPException:
+            return text, None
+
+    with ThreadPoolExecutor(max_workers=min(5, len(unique_texts))) as executor:
+        results = list(executor.map(translate_one, unique_texts))
+    translations = {text: translation for text, translation in results if translation}
+    failed_texts = [text for text, translation in results if not translation]
+    if failed_texts:
+        _logger.warning(
+            "Live translation could not translate %d of %d text entries",
+            len(failed_texts),
+            len(unique_texts),
+        )
     return {
-        "language": language,
-        "ui": {**hindi["ui"], **requested["ui"]},
-        "categories": {**hindi["categories"], **requested["categories"]},
-        "schemes": requested["schemes"],
-        "assistant": requested.get("assistant", {}),
+        "language": payload.language,
+        "translations": translations,
+        "failed_texts": failed_texts,
     }
 
 
 @app.post("/api/v1/auth/register", status_code=201)
 def register(payload: RegisterInput) -> dict[str, Any]:
-    if not SMTP_EMAIL or not SMTP_APP_PASSWORD:
-        raise HTTPException(
-            status_code=503,
-            detail="Email verification is not configured. Set PAHUNCH_SMTP_EMAIL and PAHUNCH_SMTP_APP_PASSWORD in .env.",
-        )
-    raw_token = secrets.token_urlsafe(32)
-    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-    expires_at = (datetime.now(timezone.utc) + timedelta(hours=24)).replace(tzinfo=None).isoformat()
     with connect_db() as db:
         try:
             cursor = db.execute(
-                "INSERT INTO users(email, password_hash, full_name) VALUES (?, ?, ?) RETURNING id",
+                """INSERT INTO users(email, password_hash, full_name)
+                VALUES (?, ?, ?) RETURNING id""",
                 (payload.email.lower(), password_hash(payload.password), payload.full_name),
             )
         except INTEGRITY_ERRORS as error:
             raise HTTPException(status_code=409, detail="An account with this email already exists") from error
         user = db.execute("SELECT * FROM users WHERE id = ?", (cursor.fetchone()["id"],)).fetchone()
         db.execute("INSERT INTO profiles(user_id) VALUES (?)", (user["id"],))
-        db.execute(
-            "INSERT INTO email_verification_tokens(token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-            (token_hash, user["id"], expires_at),
-        )
-        user_id = user["id"]
-    try:
-        send_verification_email(payload.email.lower(), payload.full_name, raw_token)
-    except (OSError, smtplib.SMTPException) as error:
-        with connect_db() as db:
-            db.execute("DELETE FROM users WHERE id = ?", (user_id,))
-        raise HTTPException(status_code=503, detail="Unable to send the verification email. Check Gmail SMTP settings and try again.") from error
-    return {"message": "Account created. Check your email and verify your address before signing in."}
-
-
-def send_verification_email(email: str, full_name: str, token: str) -> None:
-    message = EmailMessage()
-    message["Subject"] = "Verify your Pahunch email"
-    message["From"] = SMTP_EMAIL
-    message["To"] = email
-    verification_url = f"{PUBLIC_APP_URL}/?verify_email={token}"
-    message.set_content(
-        f"Hello {full_name},\n\n"
-        "Verify your email address to activate your Pahunch account:\n"
-        f"{verification_url}\n\n"
-        "This link expires in 24 hours. If you did not create this account, ignore this message."
-    )
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
-        server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
-        server.send_message(message)
-
-
-@app.post("/api/v1/auth/verify-email")
-def verify_email(payload: VerifyEmailInput) -> dict[str, str]:
-    token_hash = hashlib.sha256(payload.token.encode()).hexdigest()
-    with connect_db() as db:
-        token = db.execute(
-            """SELECT user_id FROM email_verification_tokens
-            WHERE token_hash = ? AND expires_at > CURRENT_TIMESTAMP""",
-            (token_hash,),
-        ).fetchone()
-        if not token:
-            raise HTTPException(status_code=400, detail="Verification link is invalid or expired. Create a new account and try again.")
-        db.execute("UPDATE users SET email_verified = 1 WHERE id = ?", (token["user_id"],))
-        db.execute("DELETE FROM email_verification_tokens WHERE user_id = ?", (token["user_id"],))
-    return {"message": "Email verified. You can now sign in."}
+    return {"message": "Account created. You can sign in now."}
 
 
 @app.post("/api/v1/auth/login")
@@ -746,8 +1150,6 @@ def login(payload: LoginInput) -> dict[str, Any]:
         user = db.execute("SELECT * FROM users WHERE email = ?", (payload.email.lower(),)).fetchone()
         if not user or not password_matches(payload.password, user["password_hash"]):
             raise HTTPException(status_code=401, detail="Email or password is incorrect")
-        if not user["email_verified"]:
-            raise HTTPException(status_code=403, detail="Verify your email address from the link sent to your inbox before signing in.")
         return {"access_token": create_token(user), "token_type": "bearer", "user": user_summary(user, db)}
 
 
@@ -779,6 +1181,16 @@ def help_request_dict(row: Any) -> dict[str, Any]:
     request = dict(row)
     request["contact_consent"] = bool(request.get("contact_consent"))
     return request
+
+
+def utc_timestamp(value: Any) -> str:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 @app.post("/api/v1/volunteer/applications", status_code=201)
@@ -816,7 +1228,8 @@ def list_volunteer_applications(user: Any = Depends(admin_user)) -> dict[str, An
             ORDER BY CASE va.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
             va.created_at DESC"""
         ).fetchall()
-    return {"items": [dict(record) for record in records], "total": len(records)}
+    items = [dict(record) for record in records]
+    return {"items": items, "total": len(items)}
 
 
 @app.post("/api/v1/admin/volunteer-applications/{volunteer_user_id}/review")
@@ -840,6 +1253,13 @@ def review_volunteer_application(
             (next_status, user["id"], volunteer_user_id),
         )
         if next_status == "approved":
+            available_volunteers = db.execute(
+                """SELECT COUNT(*) AS total FROM volunteer_applications va
+                WHERE va.status = 'approved'"""
+            ).fetchone()["total"]
+        else:
+            available_volunteers = 0
+        if available_volunteers == 1:
             db.execute(
                 """UPDATE help_requests
                 SET status = 'claimed', claimed_by = ?, updated_at = CURRENT_TIMESTAMP
@@ -870,7 +1290,7 @@ def create_help_request(payload: HelpRequestInput, user: Any = Depends(current_u
         volunteer = db.execute(
             """SELECT u.id FROM users u
             JOIN volunteer_applications va ON va.user_id = u.id
-            WHERE va.status = 'approved' AND u.email_verified = 1 AND u.id <> ?
+            WHERE va.status = 'approved' AND u.id <> ?
             ORDER BY (
                 SELECT COUNT(*) FROM help_requests active
                 WHERE active.claimed_by = u.id AND active.status = 'claimed'
@@ -955,14 +1375,75 @@ def cancel_help_request(request_id: int, user: Any = Depends(current_user)) -> d
     return {"status": "cancelled"}
 
 
+def help_chat_request(request_id: int, user: Any, db: DatabaseConnection) -> Any:
+    record = db.execute(
+        """SELECT id, citizen_user_id, claimed_by, status, contact_consent
+        FROM help_requests WHERE id = ?""",
+        (request_id,),
+    ).fetchone()
+    if not record:
+        raise HTTPException(status_code=404, detail="Help request not found")
+    is_citizen = record["citizen_user_id"] == user["id"]
+    is_assigned_volunteer = record["claimed_by"] == user["id"]
+    if is_assigned_volunteer:
+        require_approved_volunteer(user, db)
+    if not (is_citizen or is_assigned_volunteer) or not record["contact_consent"]:
+        raise HTTPException(status_code=404, detail="Help request not found")
+    if record["status"] not in {"claimed", "completed"}:
+        raise HTTPException(status_code=409, detail="Chat is available after a volunteer is assigned")
+    return record
+
+
+@app.get("/api/v1/help-requests/{request_id}/messages")
+def list_help_messages(request_id: int, user: Any = Depends(current_user)) -> dict[str, Any]:
+    with connect_db() as db:
+        help_chat_request(request_id, user, db)
+        records = db.execute(
+            """SELECT hm.id, hm.sender_user_id, u.full_name AS sender_name,
+            hm.message, hm.created_at
+            FROM help_messages hm JOIN users u ON u.id = hm.sender_user_id
+            WHERE hm.help_request_id = ? ORDER BY hm.id DESC LIMIT 200""",
+            (request_id,),
+        ).fetchall()
+    items = [dict(record) for record in reversed(records)]
+    for item in items:
+        item["created_at"] = utc_timestamp(item["created_at"])
+    return {"items": items, "total": len(items)}
+
+
+@app.post("/api/v1/help-requests/{request_id}/messages", status_code=201)
+def create_help_message(
+    request_id: int,
+    payload: HelpMessageInput,
+    user: Any = Depends(current_user),
+) -> dict[str, Any]:
+    with connect_db() as db:
+        help_request = help_chat_request(request_id, user, db)
+        if help_request["status"] != "claimed":
+            raise HTTPException(status_code=409, detail="Chat is closed for completed requests")
+        created = db.execute(
+            """INSERT INTO help_messages(help_request_id, sender_user_id, message)
+            VALUES (?, ?, ?) RETURNING id""",
+            (request_id, user["id"], payload.message),
+        ).fetchone()
+        record = db.execute(
+            """SELECT hm.id, hm.sender_user_id, u.full_name AS sender_name,
+            hm.message, hm.created_at
+            FROM help_messages hm JOIN users u ON u.id = hm.sender_user_id
+            WHERE hm.id = ?""",
+            (created["id"],),
+        ).fetchone()
+    response = dict(record)
+    response["created_at"] = utc_timestamp(response["created_at"])
+    return response
+
+
 @app.get("/api/v1/volunteer/help-requests")
 def list_volunteer_help_requests(user: Any = Depends(current_user)) -> dict[str, Any]:
     with connect_db() as db:
         require_approved_volunteer(user, db)
         available_volunteers = db.execute(
-            """SELECT COUNT(*) AS total FROM volunteer_applications va
-            JOIN users u ON u.id = va.user_id
-            WHERE va.status = 'approved' AND u.email_verified = 1"""
+            "SELECT COUNT(*) AS total FROM volunteer_applications WHERE status = 'approved'"
         ).fetchone()["total"]
         if available_volunteers == 1:
             db.execute(
@@ -1048,6 +1529,38 @@ def update_profile(payload: ProfileInput, user: Any = Depends(current_user)) -> 
         return profile_for(user["id"], db)
 
 
+@app.patch("/api/v1/profile")
+def patch_profile(payload: ProfilePatchInput, user: Any = Depends(current_user)) -> dict[str, Any]:
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=422, detail="Provide at least one profile field to update.")
+    full_name = updates.pop("full_name", None)
+    with connect_db() as db:
+        if full_name is not None:
+            db.execute("UPDATE users SET full_name = ? WHERE id = ?", (full_name, user["id"]))
+        if updates:
+            profile = profile_for(user["id"], db)
+            profile.update(updates)
+            db.execute(
+                """INSERT INTO profiles(user_id, age, annual_income, state, category, gender, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET age=excluded.age,
+                annual_income=excluded.annual_income, state=excluded.state,
+                category=excluded.category, gender=excluded.gender, updated_at=CURRENT_TIMESTAMP""",
+                (
+                    user["id"],
+                    profile.get("age"),
+                    profile.get("annual_income"),
+                    profile.get("state") or "",
+                    profile.get("category") or "",
+                    profile.get("gender") or "",
+                ),
+            )
+        current_profile = profile_for(user["id"], db)
+        current_name = db.execute("SELECT full_name FROM users WHERE id = ?", (user["id"],)).fetchone()["full_name"]
+    return {"profile": current_profile, "full_name": current_name}
+
+
 @app.get("/api/v1/admin/profiles")
 def list_profiles(user: Any = Depends(admin_user)) -> dict[str, Any]:
     with connect_db() as db:
@@ -1080,6 +1593,94 @@ def list_admin_schemes(
             tuple(params),
         ).fetchall()
         return {"items": [scheme_dict(row) for row in records], "total": len(records)}
+
+
+@app.get("/api/v1/admin/schemes/source-checks")
+def list_scheme_source_checks(user: Any = Depends(admin_user)) -> dict[str, Any]:
+    from backend.scheme_source_monitor import get_source_checks
+
+    return get_source_checks()
+
+
+@app.post("/api/v1/admin/schemes/check-sources")
+def run_scheme_source_checks(user: Any = Depends(admin_user)) -> dict[str, Any]:
+    from backend.scheme_source_monitor import SourceCheckBusy, check_sources
+
+    try:
+        result = check_sources()
+    except SourceCheckBusy as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    record_audit(
+        user["id"],
+        "check",
+        "scheme_sources",
+        "all",
+        {},
+        {"checked": result["checked"], "changed": result["changed"], "errors": result["errors"]},
+    )
+    return result
+
+
+@app.get("/api/v1/admin/schemes/discovery-feeds")
+def list_scheme_discovery_feeds(user: Any = Depends(admin_user)) -> dict[str, Any]:
+    from backend.scheme_feed_discovery import list_discovery_feeds
+
+    return list_discovery_feeds()
+
+
+@app.post("/api/v1/admin/schemes/discovery-feeds", status_code=201)
+def create_scheme_discovery_feed(
+    payload: SchemeDiscoveryFeedInput,
+    user: Any = Depends(admin_user),
+) -> dict[str, Any]:
+    from backend.scheme_feed_discovery import add_discovery_feed
+
+    try:
+        feed = add_discovery_feed(payload.name, payload.feed_url)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except INTEGRITY_ERRORS as error:
+        raise HTTPException(status_code=409, detail="This official feed is already configured") from error
+    record_audit(user["id"], "create", "scheme_discovery_feed", feed["id"], {}, feed)
+    return feed
+
+
+@app.delete("/api/v1/admin/schemes/discovery-feeds/{feed_id}")
+def delete_scheme_discovery_feed(
+    feed_id: str,
+    user: Any = Depends(admin_user),
+) -> dict[str, str]:
+    from backend.scheme_feed_discovery import remove_discovery_feed
+
+    if not remove_discovery_feed(feed_id):
+        raise HTTPException(status_code=404, detail="Official feed not found")
+    record_audit(user["id"], "delete", "scheme_discovery_feed", feed_id, {}, {})
+    return {"status": "deleted", "message": "Official feed removed. Existing draft candidates were kept."}
+
+
+@app.post("/api/v1/admin/schemes/discover-from-feeds")
+def run_scheme_discovery(user: Any = Depends(admin_user)) -> dict[str, Any]:
+    from backend.scheme_feed_discovery import scan_discovery_feeds
+
+    try:
+        result = scan_discovery_feeds()
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    record_audit(
+        user["id"],
+        "discover",
+        "scheme_discovery_feeds",
+        "all",
+        {},
+        {
+            "feeds_checked": result["feeds_checked"],
+            "matched": result["matched"],
+            "imported": result["imported"],
+            "skipped": result["skipped"],
+            "errors": result["errors"],
+        },
+    )
+    return result
 
 
 @app.get("/api/v1/admin/audit-logs")
@@ -1119,34 +1720,77 @@ def create_scheme(payload: SchemeInput, user: Any = Depends(admin_user)) -> dict
     scheme_id = re.sub(r"[^a-z0-9]+", "-", payload.name.lower()).strip("-")[:70]
     if not scheme_id:
         raise HTTPException(status_code=422, detail="Scheme name must contain letters or numbers")
-    scheme["id"] = scheme_id
-    scheme["status"] = "draft"
-    scheme["approval_notes"] = ""
-    scheme["approved_by"] = None
-    scheme["approved_at"] = None
-    scheme["catalog_source"] = "manual"
-    columns = [
-        "id", "name", "department", "category", "summary", "benefit", "max_income",
-        "min_age", "max_age", "states", "categories", "genders", "documents",
-        "deadline", "featured", "source_url", "last_verified_at", "application_status",
-        "window_notes", "eligibility_notes", "is_sample_data",
-        "status", "approval_notes", "approved_by", "approved_at", "catalog_source",
-    ]
-    values = [scheme[column] for column in columns]
-    placeholders = ", ".join("?" for _ in columns)
     with connect_db() as db:
         try:
-            db.execute(
-                f"INSERT INTO schemes ({', '.join(columns)}) VALUES ({placeholders})",
-                tuple(values),
-            )
+            result = insert_scheme_record(db, scheme_id, scheme, "manual")
         except INTEGRITY_ERRORS as error:
             raise HTTPException(status_code=409, detail="A scheme with this name already exists") from error
-        row = db.execute("SELECT * FROM schemes WHERE id = ?", (scheme_id,)).fetchone()
-        result = scheme_dict(row)
     record_audit(user["id"], "create", "scheme", scheme_id, {}, result)
     _scheme_cache.clear()
     return result
+
+
+@app.post("/api/v1/admin/schemes/import", status_code=201)
+def import_scheme_dataset(
+    payload: SchemeImportInput,
+    user: Any = Depends(admin_user),
+) -> dict[str, Any]:
+    prepared: list[tuple[str, dict[str, Any]]] = []
+    for item in payload.items:
+        scheme = validate_scheme_input(item)
+        scheme_id = item.id or re.sub(r"[^a-z0-9]+", "-", item.name.lower()).strip("-")[:70]
+        if not scheme_id:
+            raise HTTPException(status_code=422, detail="Scheme name must contain letters or numbers")
+        prepared.append((scheme_id, scheme))
+
+    scheme_ids = [scheme_id for scheme_id, _ in prepared]
+    if len(set(scheme_ids)) != len(scheme_ids):
+        raise HTTPException(status_code=422, detail="Dataset contains duplicate scheme IDs")
+    with connect_db() as db:
+        placeholders = ", ".join("?" for _ in scheme_ids)
+        existing = db.execute(
+            f"SELECT id FROM schemes WHERE id IN ({placeholders})",
+            tuple(scheme_ids),
+        ).fetchall()
+        existing_ids = {record["id"] for record in existing}
+        skipped_ids = [scheme_id for scheme_id in scheme_ids if scheme_id in existing_ids]
+        new_records = [
+            (scheme_id, scheme)
+            for scheme_id, scheme in prepared
+            if scheme_id not in existing_ids
+        ]
+        if not new_records:
+            return {
+                "imported": 0,
+                "skipped": len(skipped_ids),
+                "skipped_ids": skipped_ids,
+                "items": [],
+                "message": "No new schemes found; existing records were left unchanged.",
+            }
+        try:
+            imported = [
+                insert_scheme_record(db, scheme_id, scheme, "dataset_import")
+                for scheme_id, scheme in new_records
+            ]
+        except INTEGRITY_ERRORS as error:
+            raise HTTPException(status_code=409, detail="A scheme in this dataset already exists") from error
+
+    record_audit(
+        user["id"],
+        "import",
+        "scheme_dataset",
+        str(len(imported)),
+        {},
+        {"scheme_ids": scheme_ids, "status": "draft"},
+    )
+    _scheme_cache.clear()
+    return {
+        "imported": len(imported),
+        "skipped": len(skipped_ids),
+        "skipped_ids": skipped_ids,
+        "items": imported,
+        "message": "Dataset entries were added as drafts and require administrator review.",
+    }
 
 
 @app.put("/api/v1/admin/schemes/{scheme_id}")
@@ -1159,7 +1803,7 @@ def replace_scheme(
     columns = [
         "name", "department", "category", "summary", "benefit", "max_income",
         "min_age", "max_age", "states", "categories", "genders", "documents",
-        "deadline", "featured", "source_url", "last_verified_at", "application_status",
+        "deadline", "featured", "source_url", "application_status",
         "window_notes", "eligibility_notes", "is_sample_data",
     ]
     with connect_db() as db:
@@ -1169,7 +1813,9 @@ def replace_scheme(
         before = scheme_dict(existing)
         try:
             db.execute(
-                f"UPDATE schemes SET {', '.join(f'{column} = ?' for column in columns)} WHERE id = ?",
+                f"UPDATE schemes SET {', '.join(f'{column} = ?' for column in columns)}, "
+                "status = 'draft', approval_notes = 'Updated scheme requires a fresh review.', "
+                "approved_by = NULL, approved_at = NULL, last_verified_at = '' WHERE id = ?",
                 tuple(scheme[column] for column in columns) + (scheme_id,),
             )
         except INTEGRITY_ERRORS as error:
@@ -1190,10 +1836,41 @@ def review_scheme(scheme_id: str, payload: ReviewInput, user: Any = Depends(admi
         before = scheme_dict(existing)
         status_map = {"approve": "published", "reject": "rejected", "publish": "published", "deactivate": "inactive"}
         next_status = status_map[payload.action]
-        db.execute(
-            "UPDATE schemes SET status = ?, approval_notes = ?, approved_by = ?, approved_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-            (next_status, payload.notes, user["id"], datetime.now(timezone.utc).isoformat(), scheme_id),
+        if next_status == "published" and existing["catalog_source"] == "official_feed":
+            documents = json.loads(existing["documents"] or "[]")
+            incomplete = (
+                existing["department"] == "Verify department on official source"
+                or existing["benefit"] == "Verify benefit on official source"
+                or any(document == "Verify required documents on official source" for document in documents)
+                or "eligibility criteria were not extracted" in existing["eligibility_notes"].lower()
+            )
+            if incomplete:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Complete and verify the department, benefit, eligibility notes, and document checklist before publishing this feed candidate.",
+                )
+        verified_at = (
+            datetime.now(timezone.utc).date().isoformat()
+            if next_status == "published"
+            else existing["last_verified_at"]
         )
+        db.execute(
+            """UPDATE schemes SET status = ?, approval_notes = ?, approved_by = ?, approved_at = ?,
+            last_verified_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?""",
+            (
+                next_status,
+                payload.notes,
+                user["id"],
+                datetime.now(timezone.utc).isoformat(),
+                verified_at,
+                scheme_id,
+            ),
+        )
+        if next_status == "published":
+            db.execute(
+                "UPDATE scheme_source_checks SET changed_at = NULL WHERE scheme_id = ?",
+                (scheme_id,),
+            )
         row = db.execute("SELECT * FROM schemes WHERE id = ?", (scheme_id,)).fetchone()
         result = scheme_dict(row)
     record_audit(user["id"], payload.action, "scheme", scheme_id, before, result)
@@ -1276,8 +1953,7 @@ def list_schemes(
         _scheme_cache[cache_key] = (now + SCHEME_CACHE_TTL, rows)
     enriched = []
     for scheme in rows:
-        reasons = eligibility_reasons(scheme, profile)
-        enriched.append({**scheme, "eligible": not reasons, "eligibility_reasons": reasons})
+        enriched.append(assessed_scheme(scheme, profile))
     total = len(enriched)
     start = (page - 1) * page_size
     response.headers["Cache-Control"] = "private, no-store"
@@ -1293,8 +1969,7 @@ def get_scheme(scheme_id: str, user: Any = Depends(current_user)) -> dict[str, A
             raise HTTPException(status_code=404, detail="Scheme not found")
         scheme = scheme_dict(row)
         profile = profile_for(user["id"], db)
-        reasons = eligibility_reasons(scheme, profile)
-        return {**scheme, "eligible": not reasons, "eligibility_reasons": reasons}
+        return assessed_scheme(scheme, profile)
 
 
 @app.get("/api/v1/eligibility")
@@ -1304,70 +1979,181 @@ def eligibility(user: Any = Depends(current_user)) -> dict[str, Any]:
         schemes = [scheme_dict(row) for row in db.execute("SELECT * FROM schemes WHERE status = 'published' ORDER BY featured DESC, name").fetchall()]
         matches = []
         for scheme in schemes:
-            reasons = eligibility_reasons(scheme, profile)
-            matches.append({**scheme, "eligible": not reasons, "eligibility_reasons": reasons})
-    return {"profile_complete": all(profile.get(field) not in (None, "") for field in ("age", "annual_income", "state")), "eligible_count": sum(item["eligible"] for item in matches), "schemes": matches}
+            matches.append(assessed_scheme(scheme, profile))
+    return {
+        "profile_complete": all(profile.get(field) not in (None, "") for field in ("age", "annual_income", "state")),
+        "eligible_count": sum(item["eligibility_status"] == "eligible" for item in matches),
+        "potential_match_count": sum(item["potential_match"] for item in matches),
+        "schemes": matches,
+    }
 
 
 @app.post("/api/v1/assistant/chat")
 def assistant_chat(payload: AssistantInput, user: Any = Depends(current_user)) -> dict[str, Any]:
-    message = payload.message.lower()
-    language = payload.language
-    assistant_texts = (
-        {
-            "eligible_intro": "Based on the details in your profile, you may be eligible for {names}. Check each scheme's official criteria before applying.",
-            "no_schemes": "no schemes yet",
-            "scheme_details": "{name} is offered by the {department}. {summary} The listed benefit is {benefit}. Required documents: {documents}. Official website: {source_url}. Verify the current rules there.",
-            "documents": "Documents vary by scheme. Open a scheme card to see its checklist. Common items include Aadhaar, proof of residence, an income certificate, and bank account details.",
-            "application_status": "Pahunch does not track applications submitted on government websites. Visit the scheme's official website to apply and check its status.",
-            "default": "I can help you find eligible schemes and understand their benefits and document checklists. Open a scheme's official website to apply.",
-        }
-        if language == "en"
-        else TRANSLATION_CATALOG["languages"][language]["assistant"]
-    )
-
-    def localized_reply(key: str, **values: str) -> str:
-        return assistant_texts[key].format(**values)
-
-    with connect_db() as db:
-        profile = require_complete_profile(user["id"], db)
-        schemes = [scheme_dict(row) for row in db.execute("SELECT * FROM schemes WHERE status = 'published' ORDER BY featured DESC, name").fetchall()]
-    matches = [
-        scheme for scheme in schemes
-        if any(word in f"{scheme['name']} {scheme['category']} {scheme['summary']}".lower() for word in message.split() if len(word) > 3)
-    ]
-    if any(term in message for term in (
-        "eligible", "match", "for me", "recommend", "पात्र", "मेरे लिए", "योग्य",
-        "ਯੋਗ", "ਪਾਤਰ", "ਮੇਰੇ ਲਈ", "ਸੁਝਾਅ",
-    )):
-        eligible = [scheme for scheme in schemes if not eligibility_reasons(scheme, profile)]
-        names = ", ".join(scheme["name"] for scheme in eligible[:4]) or assistant_texts["no_schemes"]
-        reply = localized_reply("eligible_intro", names=names)
-        references = [scheme["id"] for scheme in eligible[:4]]
-    elif matches:
-        scheme = matches[0]
-        reply = localized_reply(
-            "scheme_details",
-            name=scheme["name"],
-            department=scheme["department"],
-            summary=scheme["summary"],
-            benefit=scheme["benefit"],
-            documents=", ".join(scheme["documents"]),
-            source_url=scheme["source_url"],
+    if not payload.cloud_processing_consent:
+        raise HTTPException(
+            status_code=428,
+            detail="Please consent to send this chat and relevant profile details to Sarvam AI.",
         )
-        references = [scheme["id"]]
-    elif any(term in message for term in (
-        "document", "documents", "paper", "bring", "दस्तावेज़", "दस्तावेज", "कागज़",
-        "ਦਸਤਾਵੇਜ਼", "ਕਾਗਜ਼",
-    )):
-        reply = localized_reply("documents")
-        references = []
-    elif any(term in message for term in (
-        "track", "status", "application", "आवेदन", "स्थिति", "ਅਰਜ਼ੀ", "ਦਰਖ਼ਾਸਤ", "ਸਥਿਤੀ",
-    )):
-        reply = localized_reply("application_status")
-        references = []
-    else:
-        reply = localized_reply("default")
-        references = []
-    return {"reply": reply, "scheme_ids": references, "assistant_mode": "rules-based demo"}
+    if not SARVAM_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="The voice and multilingual assistant requires PAHUNCH_SARVAM_API_KEY in the backend environment.",
+        )
+    with connect_db() as db:
+        account = db.execute(
+            "SELECT full_name FROM users WHERE id = ?",
+            (user["id"],),
+        ).fetchone()
+        volunteer_application = db.execute(
+            "SELECT status FROM volunteer_applications WHERE user_id = ?",
+            (user["id"],),
+        ).fetchone()
+        profile = profile_for(user["id"], db)
+        schemes = [
+            scheme_dict(row)
+            for row in db.execute(
+                "SELECT * FROM schemes WHERE status = 'published' ORDER BY featured DESC, name LIMIT 30"
+            ).fetchall()
+        ]
+    context = {
+        "account_name": account["full_name"],
+        "profile": {
+            "age": profile.get("age"),
+            "annual_income": profile.get("annual_income"),
+            "state": profile.get("state") or "",
+            "category": profile.get("category") or "",
+            "gender": profile.get("gender") or "",
+        },
+        "volunteer_help_available": user["role"] != "admin"
+        and (not volunteer_application or volunteer_application["status"] != "approved"),
+        "published_schemes": [
+            {
+                "name": scheme["name"],
+                "summary": scheme["summary"],
+                "benefit": scheme["benefit"],
+                "documents": scheme["documents"],
+                "official_url": scheme["source_url"],
+            }
+            for scheme in schemes
+        ],
+    }
+    system_message = (
+        "You are Pahunch, a careful voice-and-text guide for Indian government schemes. "
+        f"Reply in {payload.language} (en=English, hi=Hindi, pa=Punjabi); keep wording simple and conversational. "
+        "Use only the supplied profile and published-scheme context; say when something is unknown and direct the user "
+        "to the official website for current rules. Never claim eligibility is an official decision. Pahunch cannot "
+        "submit applications or access government websites for the user. Never ask for passwords, OTPs, Aadhaar numbers, "
+        "bank credentials, or identity-document uploads. If the user shares a secret, tell them not to share it. "
+        "Extract profile_updates only from details the user explicitly stated; never infer or overwrite missing details. "
+        "Ask the user to confirm changes before saving. Set offer_volunteer_help true only if volunteer_help_available "
+        "is true and the user asks about filling an "
+        "application/form or appears stuck applying; the reply should ask whether they want an approved volunteer to guide "
+        "them. The volunteer may guide only and cannot fill or submit the government application. "
+        "Return exactly one JSON object with keys reply (string), profile_updates (object or null with only full_name, "
+        "age, annual_income, state, category, gender), and offer_volunteer_help (boolean). Do not include markdown."
+    )
+    messages = [
+        {"role": "system", "content": system_message},
+        {"role": "system", "content": f"Trusted Pahunch context: {json.dumps(context, ensure_ascii=False, default=str)}"},
+        *[
+            {"role": turn.role, "content": turn.text}
+            for turn in payload.conversation[-8:]
+        ],
+        {"role": "user", "content": payload.message},
+    ]
+    try:
+        completion = sarvam.chat_completion(messages, SARVAM_API_KEY)
+    except sarvam.SarvamServiceError as error:
+        _logger.warning("Sarvam assistant request failed: %s", error)
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    content = completion.strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.IGNORECASE)
+    structured: dict[str, Any] = {}
+    try:
+        parsed = json.loads(content)
+        if isinstance(parsed, dict):
+            structured = parsed
+    except ValueError:
+        reply_match = re.search(r'"reply"\s*:\s*("(?:\\.|[^"\\])*")', content, flags=re.DOTALL)
+        if reply_match:
+            try:
+                structured["reply"] = json.loads(reply_match.group(1))
+            except ValueError:
+                pass
+
+    reply = next(
+        (
+            structured.get(key)
+            for key in ("reply", "answer", "message", "content")
+            if isinstance(structured.get(key), str) and structured[key].strip()
+        ),
+        content,
+    )
+    raw_updates = structured.get("profile_updates")
+    allowed_fields = {"full_name", "age", "annual_income", "state", "category", "gender"}
+    updates = (
+        {key: value for key, value in raw_updates.items() if key in allowed_fields}
+        if isinstance(raw_updates, dict)
+        else {}
+    )
+    profile_updates = None
+    if updates:
+        try:
+            profile_updates = AssistantProfileUpdates.model_validate(updates)
+        except ValidationError:
+            _logger.warning("Sarvam assistant returned invalid profile suggestions; ignoring them.")
+    if "reply" not in structured:
+        _logger.warning("Sarvam assistant response was not structured JSON; returning its text without suggestions.")
+    result = AssistantResult(
+        reply=reply.strip()[:1800],
+        profile_updates=profile_updates,
+        offer_volunteer_help=structured.get("offer_volunteer_help") is True,
+    )
+    updates = result.profile_updates.model_dump(exclude_none=True) if result.profile_updates else {}
+    return {
+        "reply": result.reply,
+        "profile_updates": updates or None,
+        "offer_volunteer_help": result.offer_volunteer_help,
+        "assistant_mode": "Sarvam AI",
+    }
+
+
+@app.post("/api/v1/assistant/transcribe")
+async def transcribe_voice(
+    request: Request,
+    language: str = Query(pattern="^(en|hi|pa)$"),
+    consent: bool = Query(default=False),
+    user: Any = Depends(current_user),
+) -> dict[str, str]:
+    if not consent:
+        raise HTTPException(
+            status_code=428,
+            detail="Please consent to send this voice recording to Sarvam AI for transcription.",
+        )
+    if not SARVAM_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Voice transcription requires PAHUNCH_SARVAM_API_KEY in the backend environment.",
+        )
+    audio = await request.body()
+    if not audio:
+        raise HTTPException(status_code=400, detail="No voice recording was received.")
+    if len(audio) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="The voice recording is too large.")
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    try:
+        transcript = await asyncio.to_thread(
+            sarvam.transcribe_audio,
+            audio,
+            content_type,
+            language,
+            SARVAM_API_KEY,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=415, detail=str(error)) from error
+    except sarvam.SarvamServiceError as error:
+        _logger.warning("Sarvam voice transcription failed: %s", error)
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    return {"transcript": transcript}
