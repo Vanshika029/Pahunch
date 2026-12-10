@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -213,6 +214,66 @@ class PahunchApiTests(unittest.TestCase):
             if item["scheme_id"] == "pm-kisan"
         )
         self.assertFalse(pm_kisan["changed"])
+
+    def test_scheme_source_monitor_follows_safe_redirects_and_rejects_unapproved_hosts(self):
+        requested_paths = []
+
+        def responder(request):
+            requested_paths.append(request.url.path)
+            if request.url.path == "/robots.txt":
+                return httpx.Response(302, headers={"Location": "/crawler-rules.txt"})
+            if request.url.path == "/crawler-rules.txt":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/plain"},
+                    text="User-agent: *\nAllow: /\n",
+                )
+            if request.url.path == "/catalog":
+                return httpx.Response(302, headers={"Location": "/scheme-directory"})
+            if request.url.path == "/scheme-directory":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html"},
+                    text="<html><title>Scheme directory</title></html>",
+                )
+            if request.url.path == "/blocked":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://example.com/private"},
+                )
+            return httpx.Response(404)
+
+        client_class = httpx.Client
+        transport = httpx.MockTransport(responder)
+
+        def client_factory(*args, **kwargs):
+            kwargs["transport"] = transport
+            return client_class(*args, **kwargs)
+
+        with (
+            patch(
+                "backend.scheme_source_monitor.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("8.8.8.8", 443))],
+            ),
+            patch("backend.scheme_source_monitor._pace_host"),
+            patch.dict(scheme_source_monitor._robots_cache, {}, clear=True),
+            patch(
+                "backend.scheme_source_monitor.httpx.Client",
+                side_effect=client_factory,
+            ),
+        ):
+            fetched = scheme_source_monitor._download_source(
+                "https://pmkisan.gov.in/catalog"
+            )
+            blocked_redirect = scheme_source_monitor._download_source(
+                "https://pmkisan.gov.in/blocked"
+            )
+
+        self.assertEqual(fetched.http_status, 200)
+        self.assertEqual(fetched.final_url, "https://pmkisan.gov.in/scheme-directory")
+        self.assertEqual(fetched.content_type, "text/html")
+        self.assertIn("Source redirect rejected", blocked_redirect.error)
+        self.assertNotIn("/private", requested_paths)
 
     def test_structured_scheme_change_is_queued_until_admin_approval(self):
         scheme_id = "pm-kisan"

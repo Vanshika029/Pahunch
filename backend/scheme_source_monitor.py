@@ -29,6 +29,8 @@ MAX_DOCUMENTS_PER_SOURCE = 12
 HOST_MIN_INTERVAL_SECONDS = 1.0
 MAX_RETRIES = 2
 RETRY_DELAY_SECONDS = 1.0
+MAX_REDIRECTS = 5
+REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 PAHUNCH_USER_AGENT = "PahunchSchemeSourceMonitor/1.0"
 APPROVED_SOURCE_ROOTS = (
     "gov.in",
@@ -61,6 +63,7 @@ class FetchResult:
     etag: str = ""
     last_modified: str = ""
     retry_after: str = ""
+    final_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,20 @@ def _pace_host(hostname: str) -> None:
         time.sleep(wait)
 
 
+def _redirect_target(current_url: str, response: httpx.Response) -> tuple[str | None, str]:
+    location = response.headers.get("location", "").strip()
+    if not location:
+        return None, "Source redirect did not include a destination"
+    try:
+        target = urljoin(current_url, location)
+        parsed = urlsplit(target)
+        target = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+        _validate_source_url(target)
+    except ValueError as error:
+        return None, f"Source redirect rejected: {error}"
+    return target, ""
+
+
 def _robots_allowed(source_url: str, hostname: str) -> tuple[bool, str]:
     now = time.monotonic()
     with _robots_cache_lock:
@@ -174,20 +191,29 @@ def _robots_allowed(source_url: str, hostname: str) -> tuple[bool, str]:
     parsed = urlsplit(source_url)
     robots_url = urlunsplit(("https", parsed.netloc, "/robots.txt", "", ""))
     try:
-        _validate_source_url(robots_url)
-    except ValueError as error:
-        return False, f"Could not validate robots.txt URL: {error}"
-    _pace_host(hostname)
-    try:
         with httpx.Client(
             timeout=SOURCE_TIMEOUT_SECONDS,
             follow_redirects=False,
             trust_env=False,
             headers={"User-Agent": PAHUNCH_USER_AGENT, "Accept": "text/plain"},
         ) as client:
-            response = client.get(robots_url)
+            current_url = robots_url
+            for redirect_count in range(MAX_REDIRECTS + 1):
+                current_hostname = _validate_source_url(current_url)
+                _pace_host(current_hostname)
+                response = client.get(current_url)
+                if response.status_code not in REDIRECT_STATUS_CODES:
+                    break
+                if redirect_count == MAX_REDIRECTS:
+                    return False, "robots.txt exceeded the redirect limit; scan skipped"
+                redirect_url, redirect_error = _redirect_target(current_url, response)
+                if redirect_error or not redirect_url:
+                    return False, f"Could not retrieve robots.txt ({redirect_error})"
+                current_url = redirect_url
     except httpx.HTTPError as error:
         return False, f"Could not retrieve robots.txt ({type(error).__name__})"
+    except ValueError as error:
+        return False, f"Could not validate robots.txt URL: {error}"
 
     if response.status_code in {404, 410}:
         rules = None
@@ -251,7 +277,7 @@ def _download_source(
         headers["If-Modified-Since"] = last_modified
     last_error = "Source request failed"
     for attempt in range(MAX_RETRIES):
-        _pace_host(hostname)
+        should_retry = False
         try:
             with httpx.Client(
                 timeout=SOURCE_TIMEOUT_SECONDS,
@@ -259,61 +285,105 @@ def _download_source(
                 trust_env=False,
                 headers=headers,
             ) as client:
-                with client.stream("GET", source_url) as response:
-                    status = response.status_code
-                    if status == 304:
-                        return FetchResult(
-                            None, status, "", etag=etag,
-                            last_modified=last_modified,
-                        )
-                    if status == 429:
-                        retry_after = _retry_after_timestamp(
-                            response.headers.get("retry-after", "")
-                        )
-                        return FetchResult(
-                            None,
-                            status,
-                            "Source rate limited the scan; retry scheduled.",
-                            retry_after=str(retry_after) if retry_after else "",
-                        )
-                    if status >= 500 and attempt + 1 < MAX_RETRIES:
-                        time.sleep(RETRY_DELAY_SECONDS * (attempt + 1))
-                        continue
-                    if not 200 <= status < 300:
-                        return FetchResult(None, status, f"Source returned HTTP {status}")
-                    content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
-                    if not (
-                        content_type.startswith("text/")
-                        or content_type in {
-                            "application/json",
-                            "application/pdf",
-                            "application/atom+xml",
-                            "application/rss+xml",
-                            "application/xml",
-                            "application/xhtml+xml",
-                        }
-                    ):
-                        return FetchResult(
-                            None, status, "Source returned an unsupported content type"
-                        )
-                    body = bytearray()
-                    for chunk in response.iter_bytes():
-                        body.extend(chunk)
-                        if len(body) > MAX_RESPONSE_BYTES:
-                            return FetchResult(
-                                None, status, "Source response exceeded the 1 MB limit"
+                current_url = source_url
+                for redirect_count in range(MAX_REDIRECTS + 1):
+                    current_hostname = _validate_source_url(current_url)
+                    if check_robots and current_url != source_url:
+                        allowed, error = _robots_allowed(current_url, current_hostname)
+                        if not allowed:
+                            return FetchResult(None, None, error)
+                    _pace_host(current_hostname)
+                    redirect_url = None
+                    with client.stream("GET", current_url) as response:
+                        status = response.status_code
+                        if status in REDIRECT_STATUS_CODES:
+                            if redirect_count == MAX_REDIRECTS:
+                                return FetchResult(
+                                    None, status, "Source exceeded the redirect limit"
+                                )
+                            redirect_url, redirect_error = _redirect_target(
+                                current_url, response
                             )
-                    return FetchResult(
-                        hashlib.sha256(body).hexdigest(),
-                        status,
-                        "",
-                        bytes(body),
-                        content_type,
-                        response.headers.get("etag", ""),
-                        response.headers.get("last-modified", ""),
-                    )
+                            if redirect_error or not redirect_url:
+                                return FetchResult(None, status, redirect_error)
+                        elif status == 304:
+                            return FetchResult(
+                                None,
+                                status,
+                                "",
+                                etag=etag,
+                                last_modified=last_modified,
+                                final_url=current_url,
+                            )
+                        elif status == 429:
+                            retry_after = _retry_after_timestamp(
+                                response.headers.get("retry-after", "")
+                            )
+                            return FetchResult(
+                                None,
+                                status,
+                                "Source rate limited the scan; retry scheduled.",
+                                retry_after=str(retry_after) if retry_after else "",
+                                final_url=current_url,
+                            )
+                        elif status >= 500 and attempt + 1 < MAX_RETRIES:
+                            time.sleep(RETRY_DELAY_SECONDS * (attempt + 1))
+                            should_retry = True
+                        elif not 200 <= status < 300:
+                            return FetchResult(
+                                None, status, f"Source returned HTTP {status}",
+                                final_url=current_url,
+                            )
+                        else:
+                            content_type = response.headers.get(
+                                "content-type", ""
+                            ).split(";", 1)[0].lower()
+                            if not (
+                                content_type.startswith("text/")
+                                or content_type in {
+                                    "application/json",
+                                    "application/pdf",
+                                    "application/atom+xml",
+                                    "application/rss+xml",
+                                    "application/xml",
+                                    "application/xhtml+xml",
+                                }
+                            ):
+                                return FetchResult(
+                                    None,
+                                    status,
+                                    "Source returned an unsupported content type",
+                                    final_url=current_url,
+                                )
+                            body = bytearray()
+                            for chunk in response.iter_bytes():
+                                body.extend(chunk)
+                                if len(body) > MAX_RESPONSE_BYTES:
+                                    return FetchResult(
+                                        None,
+                                        status,
+                                        "Source response exceeded the 1 MB limit",
+                                        final_url=current_url,
+                                    )
+                            return FetchResult(
+                                hashlib.sha256(body).hexdigest(),
+                                status,
+                                "",
+                                bytes(body),
+                                content_type,
+                                response.headers.get("etag", ""),
+                                response.headers.get("last-modified", ""),
+                                final_url=current_url,
+                            )
+                    if redirect_url:
+                        current_url = redirect_url
+                        continue
+                    if should_retry:
+                        break
         except httpx.TimeoutException:
             last_error = "Source request timed out"
+        except ValueError as error:
+            return FetchResult(None, None, f"Source redirect rejected: {error}")
         except httpx.HTTPError as error:
             LOGGER.warning(
                 "Source request failed for %s: %s", hostname, type(error).__name__
@@ -476,6 +546,7 @@ def _fetch_source(source_url: str) -> FetchResult:
         result.etag,
         result.last_modified,
         result.retry_after,
+        result.final_url,
     )
 
 
@@ -662,7 +733,8 @@ def _documents_for_registry_source(source: dict, result: FetchResult) -> list[So
     if result.error:
         return [SourceDocument(source["source_url"], "", "", result.error)]
     source_type = source["source_type"]
-    documents = [_extract_document(source["source_url"], result)]
+    source_url = result.final_url or source["source_url"]
+    documents = [_extract_document(source_url, result)]
     if source_type == "sitemap" and result.content_type in {
         "application/xml", "application/atom+xml", "text/xml",
     }:
@@ -676,10 +748,10 @@ def _documents_for_registry_source(source: dict, result: FetchResult) -> list[So
                 if node.tag.rsplit("}", 1)[-1].lower() == "loc" and node.text
             ]
         except ET.ParseError:
-            return [SourceDocument(source["source_url"], "", "", "Sitemap is not valid XML")]
+            return [SourceDocument(source_url, "", "", "Sitemap is not valid XML")]
         candidates = [
             url for url in _same_host_urls(
-                source["source_url"], locations, MAX_DOCUMENTS_PER_SOURCE - 1
+                source_url, locations, MAX_DOCUMENTS_PER_SOURCE - 1
             )
             if re.search(r"scheme|yojana|benefit|welfare", url, re.IGNORECASE)
         ]
@@ -700,7 +772,7 @@ def _documents_for_registry_source(source: dict, result: FetchResult) -> list[So
         )
         for href in parser.links:
             try:
-                absolute = urljoin(source["source_url"], href)
+                absolute = urljoin(source_url, href)
                 if urlsplit(absolute).path.lower().endswith(".pdf"):
                     pdf_hrefs.append(href)
                 if discovery_terms.search(absolute):
@@ -708,7 +780,7 @@ def _documents_for_registry_source(source: dict, result: FetchResult) -> list[So
             except ValueError:
                 continue
         pdf_links = _same_host_urls(
-            source["source_url"],
+            source_url,
             pdf_hrefs,
             MAX_DOCUMENTS_PER_SOURCE - 1,
         )
@@ -718,7 +790,7 @@ def _documents_for_registry_source(source: dict, result: FetchResult) -> list[So
         remaining = max(0, MAX_DOCUMENTS_PER_SOURCE - len(documents))
         if remaining:
             scheme_links = _same_host_urls(
-                source["source_url"],
+                source_url,
                 scheme_hrefs,
                 remaining,
             )
