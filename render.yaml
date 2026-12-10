@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: pahunch
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: PAHUNCH_JWT_SECRET
+        generateValue: true
+      - key: PAHUNCH_FRONTEND_DIST
+        value: /app/frontend/dist
+      - key: PAHUNCH_SCHEME_CHECK_INTERVAL_HOURS
+        value: "168"
+      - key: PAHUNCH_SARVAM_API_KEY
+        sync: false
+      - key: PAHUNCH_GEMINI_API_KEY
+        sync: false

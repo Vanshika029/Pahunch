@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { localTranslations } from './translations'
 import {
-  ArrowDownUp, ArrowRight, BadgeCheck, Banknote, Bell, BookOpenCheck, Check,
-  CheckCircle2, ChevronDown, ChevronRight, CircleHelp, FileCheck2,
-  FileText, HeartHandshake, Landmark, LayoutDashboard, LogOut, Menu, MessageCircle,
+  ArrowDownUp, ArrowRight, BadgeCheck, Bell, BookOpenCheck, Check,
+  CheckCircle2, ChevronDown, ChevronRight, CircleHelp,
+  HeartHandshake, Landmark, LayoutDashboard, LogOut, Menu, MessageCircle,
   Mic, Search, Send, ShieldCheck, Sparkles, UserRound, Volume2, X, Languages,
   Plus, Trash2, Users, ExternalLink, RefreshCw,
 } from 'lucide-react'
 
 const API = '/api/v1'
+const indianStates = [
+  'Andaman and Nicobar Islands', 'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar',
+  'Chandigarh', 'Chhattisgarh', 'Dadra and Nagar Haveli and Daman and Diu', 'Delhi', 'Goa',
+  'Gujarat', 'Haryana', 'Himachal Pradesh', 'Jammu and Kashmir', 'Jharkhand', 'Karnataka',
+  'Kerala', 'Ladakh', 'Lakshadweep', 'Madhya Pradesh', 'Maharashtra', 'Manipur', 'Meghalaya',
+  'Mizoram', 'Nagaland', 'Odisha', 'Puducherry', 'Punjab', 'Rajasthan', 'Sikkim', 'Tamil Nadu',
+  'Telangana', 'Tripura', 'Uttar Pradesh', 'Uttarakhand', 'West Bengal',
+]
 const translationCatalogs = {
   hi: { ...localTranslations.hi },
   pa: { ...localTranslations.pa },
@@ -37,126 +45,46 @@ function splitSchemeDocuments(documents) {
   }
 }
 
-function getEligibilityState(scheme, profile = {}) {
-  const missing = []
-  const matches = []
-  const problems = []
-  const manualEligibilityNote = scheme.eligibility_notes
-  const hasProfileCriteria = scheme.min_age != null
-    || scheme.max_age != null
-    || scheme.max_income != null
-    || Boolean(scheme.states?.length)
-    || Boolean(scheme.categories?.length)
-    || Boolean(scheme.genders?.length)
-
-  if (scheme.min_age != null || scheme.max_age != null) {
-    if (profile.age == null || profile.age === '') {
-      missing.push('age')
-    } else if (scheme.min_age != null && profile.age < scheme.min_age) {
-      problems.push(`Age ${profile.age} is below the minimum age of ${scheme.min_age}.`)
-    } else if (scheme.max_age != null && profile.age > scheme.max_age) {
-      problems.push(`Age ${profile.age} is above the maximum age of ${scheme.max_age}.`)
-    } else {
-      matches.push(`Age ${profile.age} fits the eligible age range.`)
-    }
-  }
-
-  if (scheme.max_income != null) {
-    if (profile.annual_income == null || profile.annual_income === '') {
-      missing.push('annual income')
-    } else if (profile.annual_income > scheme.max_income) {
-      problems.push(`Annual income ₹${Number(profile.annual_income).toLocaleString('en-IN')} is above the limit of ₹${Number(scheme.max_income).toLocaleString('en-IN')}.`)
-    } else {
-      matches.push(`Annual income is within the limit of ₹${Number(scheme.max_income).toLocaleString('en-IN')}.`)
-    }
-  }
-
-  if (Array.isArray(scheme.states) && scheme.states.length) {
-    if (!profile.state) {
-      missing.push('state')
-    } else if (!scheme.states.includes(profile.state)) {
-      problems.push(`State “${profile.state}” is not one of the eligible states.`)
-    } else {
-      matches.push(`State “${profile.state}” is eligible for this scheme.`)
-    }
-  }
-
-  if (Array.isArray(scheme.categories) && scheme.categories.length) {
-    if (!profile.category) {
-      missing.push('social category')
-    } else if (!scheme.categories.includes(profile.category)) {
-      problems.push(`Social category “${profile.category}” is not eligible for this scheme.`)
-    } else {
-      matches.push(`Social category “${profile.category}” matches this scheme.`)
-    }
-  }
-
-  if (Array.isArray(scheme.genders) && scheme.genders.length) {
-    if (!profile.gender) {
-      missing.push('gender')
-    } else if (!scheme.genders.includes(String(profile.gender).toLowerCase())) {
-      problems.push(`Gender “${profile.gender}” is not one of the eligible options.`)
-    } else {
-      matches.push(`Gender “${profile.gender}” matches the eligible list.`)
-    }
-  }
-
-  if (problems.length) {
-    return {
-      status: 'not_eligible',
-      missing,
-      matches,
-      reasons: [
-        ...problems,
-        ...(missing.length ? [`We need your ${missing.join(', ')} to confirm eligibility.`] : []),
-        ...(manualEligibilityNote ? [manualEligibilityNote] : []),
-      ],
-    }
-  }
-
-  if (missing.length) {
-    return {
-      status: 'possibly_eligible',
-      missing,
-      matches,
-      reasons: [
-        `We need your ${missing.join(', ')} to confirm eligibility.`,
-        ...(manualEligibilityNote ? [manualEligibilityNote] : []),
-      ],
-    }
-  }
-
-  if (manualEligibilityNote) {
-    return {
-      status: 'possibly_eligible',
-      missing: [],
-      matches,
-      reasons: [manualEligibilityNote],
-    }
-  }
-
-  if (!hasProfileCriteria) {
-    return {
-      status: 'possibly_eligible',
-      missing: [],
-      matches,
-      reasons: ['Verified profile-based eligibility criteria are not available for this scheme.'],
-    }
-  }
-
-  return {
-    status: 'eligible',
-    missing: [],
-    matches,
-    reasons: matches,
-  }
-}
-
 const languageOptions = [
   { code: 'en', label: 'English' },
   { code: 'hi', label: 'हिन्दी' },
   { code: 'pa', label: 'ਪੰਜਾਬੀ' },
 ]
+const helpTopicOptions = [
+  { value: 'scheme_information', label: 'Understand the scheme' },
+  { value: 'documents', label: 'Prepare required documents' },
+  { value: 'portal_navigation', label: 'Use the official website' },
+  { value: 'other', label: 'Something else' },
+]
+
+function HelpRequestFields({ helpTopic, setHelpTopic, preferredLanguage, setPreferredLanguage, language }) {
+  return (
+    <>
+      <label>{tr('What do you need help with?', language)}
+        <select required value={helpTopic} onChange={event => setHelpTopic(event.target.value)}>
+          <option value="">{tr('Choose a type of help', language)}</option>
+          {helpTopicOptions.map(option => <option key={option.value} value={option.value}>{tr(option.label, language)}</option>)}
+        </select>
+      </label>
+      <label>{tr('Preferred language', language)}
+        <select required value={preferredLanguage} onChange={event => setPreferredLanguage(event.target.value)}>
+          {languageOptions.map(option => <option key={option.code} value={option.code}>{tr(option.label, language)}</option>)}
+        </select>
+      </label>
+    </>
+  )
+}
+
+function helpTopicLabel(value, language) {
+  const topic = helpTopicOptions.find(option => option.value === value)
+  return tr(topic?.label || 'Something else', language)
+}
+
+function mergeHelpMessages(current, incoming) {
+  return [...new Map([...current, ...incoming].map(item => [item.id, item])).values()]
+    .sort((first, second) => first.id - second.id)
+    .slice(-200)
+}
 
 function translateEligibilityText(text, language) {
   const messages = [
@@ -359,8 +287,7 @@ function Login({ onLogin, language, onToggleLanguage }) {
   )
 }
 
-function SchemeCard({ scheme, onOpen, compact = false, language = 'en', profile = {} }) {
-  const categoryIcon = { Agriculture: '🌾', Education: '📚', Healthcare: '✚', Housing: '⌂', Business: '↗', Energy: '⚡', Livelihoods: '🧰', Insurance: '🛡️', 'Social welfare': '🤝' }
+function SchemeCard({ scheme, onOpen, compact = false, language = 'en' }) {
   const applicationWindowLabels = {
     open: tr('Open now', language),
     seasonal: tr('Seasonal; check official site', language),
@@ -369,21 +296,15 @@ function SchemeCard({ scheme, onOpen, compact = false, language = 'en', profile 
   }
   const localized = localizedScheme(scheme, language)
   const { listed: listedDocuments } = splitSchemeDocuments(localized.documents)
-  const eligibility = getEligibilityState(localized, profile)
-  const tagText = eligibility.status === 'eligible' ? tr('Likely eligible', language) : eligibility.status === 'possibly_eligible' ? tr('Possibly eligible', language) : tr('Check criteria', language)
   return (
     <article className={`scheme-card${compact ? ' scheme-card-compact' : ''}`}>
-      <div className="scheme-card-top">
-        <div className={`scheme-symbol scheme-symbol-${localized.category?.toLowerCase()}`} aria-hidden="true">{categoryIcon[localized.category] || '✦'}</div>
-        {eligibility.status === 'eligible' ? <span className="eligibility-tag"><CheckCircle2 size={13} /> {tagText}</span> : eligibility.status === 'possibly_eligible' ? <span className="not-eligible-tag"><CircleHelp size={13} /> {tagText}</span> : <span className="not-eligible-tag">{tagText}</span>}
-      </div>
       <span className="scheme-category">{categoryLabel(localized.category, language)} <span>·</span> {localized.department}</span>
       <h3>{localized.name}</h3>
       <p className="scheme-summary">{localized.summary}</p>
-      <div className="scheme-benefit"><Banknote size={16} /><span>{localized.benefit}</span></div>
+      <p className="scheme-benefit"><span className="scheme-benefit-label">{tr('Benefit', language)}</span><strong>{localized.benefit}</strong></p>
       <p className="document-guidance-note">{applicationWindowLabels[localized.application_status] || applicationWindowLabels.not_stated}</p>
       <div className="scheme-card-bottom">
-        <span className="doc-count"><FileText size={14} /> {listedDocuments.length ? `${listedDocuments.length} ${tr('documents', language)}` : tr('Checklist on official site', language)}</span>
+        <span className="doc-count">{listedDocuments.length ? `${listedDocuments.length} ${tr('required documents', language)}` : tr('Checklist on official site', language)}</span>
         <button className="text-button" onClick={() => onOpen(localized)}>{tr('View details', language)} <ArrowRight size={15} /></button>
       </div>
     </article>
@@ -392,6 +313,8 @@ function SchemeCard({ scheme, onOpen, compact = false, language = 'en', profile 
 
 function VolunteerHelpRequest({ scheme, token, language = 'en' }) {
   const [open, setOpen] = useState(false)
+  const [helpTopic, setHelpTopic] = useState('')
+  const [preferredLanguage, setPreferredLanguage] = useState(language)
   const [message, setMessage] = useState('')
   const [consent, setConsent] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -407,10 +330,18 @@ function VolunteerHelpRequest({ scheme, token, language = 'en' }) {
     try {
       await request('/help-requests', {
         method: 'POST',
-        body: JSON.stringify({ scheme_id: scheme.id, message, contact_consent: consent }),
+        body: JSON.stringify({
+          scheme_id: scheme.id,
+          help_topic: helpTopic,
+          preferred_language: preferredLanguage,
+          message,
+          contact_consent: consent,
+        }),
       }, token)
       setSuccess(text('Your request was sent for automatic volunteer matching.', 'आपका अनुरोध स्वयंसेवक से जोड़ने के लिए भेज दिया गया है।'))
       setMessage('')
+      setHelpTopic('')
+      setPreferredLanguage(language)
       setConsent(false)
       setOpen(false)
     } catch (err) {
@@ -430,11 +361,18 @@ function VolunteerHelpRequest({ scheme, token, language = 'en' }) {
         <button className="button button-outline" type="button" onClick={() => setOpen(true)}>{text('Request volunteer help', 'स्वयंसेवक से मदद माँगें')}</button>
       ) : (
         <form onSubmit={submit} className="volunteer-request-form">
+          <HelpRequestFields
+            helpTopic={helpTopic}
+            setHelpTopic={setHelpTopic}
+            preferredLanguage={preferredLanguage}
+            setPreferredLanguage={setPreferredLanguage}
+            language={language}
+          />
           <label>{text('What would you like help with?', 'आपको किस काम में मदद चाहिए?')}<textarea required minLength="5" maxLength="1000" value={message} onChange={event => setMessage(event.target.value)} placeholder={text('For example: I need help understanding the application steps.', 'उदाहरण: आवेदन के चरण समझने में मदद चाहिए।')} /></label>
-          <label className="volunteer-consent"><input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} /><span>{text('I consent to sharing my name, account email, this scheme, and my message with approved volunteers so they can contact me.', 'मैं स्वीकृत स्वयंसेवकों के साथ अपना नाम, खाते का ईमेल, योजना और संदेश साझा करने की सहमति देता/देती हूँ ताकि वे मुझसे संपर्क कर सकें।')}</span></label>
+          <label className="volunteer-consent"><input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} /><span>{text('I agree to share the scheme, help topic, preferred language, and message with approved volunteers, and my name and email with the volunteer assigned to me.', 'मैं योजना, मदद का विषय, पसंदीदा भाषा और संदेश स्वीकृत स्वयंसेवकों के साथ तथा अपना नाम और ईमेल नियुक्त स्वयंसेवक के साथ साझा करने के लिए सहमत हूँ।')}</span></label>
           <div className="volunteer-form-actions">
             <button className="button button-outline" type="button" onClick={() => { setOpen(false); setError('') }}>{tr('Close', language)}</button>
-            <button className="button button-primary" type="submit" disabled={busy || !consent}>{busy ? text('Sending…', 'भेजा जा रहा है…') : text('Send request', 'अनुरोध भेजें')}</button>
+            <button className="button button-primary" type="submit" disabled={busy || !helpTopic || !consent}>{busy ? text('Sending…', 'भेजा जा रहा है…') : text('Send request', 'अनुरोध भेजें')}</button>
           </div>
         </form>
       )}
@@ -442,47 +380,33 @@ function VolunteerHelpRequest({ scheme, token, language = 'en' }) {
   )
 }
 
-function SchemeModal({ scheme, onClose, language = 'en', profile = {}, token, isVolunteer = false }) {
+function SchemeModal({ scheme, onClose, language = 'en', token, isVolunteer = false }) {
   if (!scheme) return null
   const localized = localizedScheme(scheme, language)
   const text = english => tr(english, language)
-  const eligibility = getEligibilityState(localized, profile)
   const applicationWindowLabels = {
     open: tr('Open now', language),
     seasonal: tr('Seasonal; check official site', language),
     closed: tr('Currently closed', language),
     not_stated: tr('Check official site for application dates', language),
   }
-  const missingText = eligibility.missing.length
-    ? tr(`Missing profile details: ${eligibility.missing.join(', ')}`, language)
-    : eligibility.reasons[0] || ''
   const { listed: listedDocuments, notes: documentNotes } = splitSchemeDocuments(localized.documents)
   return (
     <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}>
       <section className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="scheme-title">
         <button className="icon-button modal-close" onClick={onClose} aria-label="Close"><X size={19} /></button>
         <div className="modal-heading">
-          <div className="scheme-symbol scheme-symbol-large"><Landmark /></div>
           <span className="scheme-category">{categoryLabel(localized.category, language)} · {localized.department}</span>
           <h2 id="scheme-title">{localized.name}</h2>
           <p>{localized.summary}</p>
         </div>
-        <div className="detail-benefit"><Banknote size={19} /><div><span>{tr('WHAT YOU COULD RECEIVE', language)}</span><strong>{localized.benefit}</strong></div></div>
-        {eligibility.status === 'possibly_eligible' && (
-          <div className="notice notice-warm"><CircleHelp size={18} /><div><strong>{tr('Possibly eligible', language)}</strong><p>{missingText || tr('Some profile details are still missing, so the final check is not complete yet.', language)}</p></div></div>
-        )}
-        {eligibility.matches.length > 0 && (
-          <div className="notice notice-green"><BadgeCheck size={18} /><div><strong>{tr('Why you may be eligible', language)}</strong><ul>{eligibility.matches.map((rule) => <li key={rule}>{tr(rule, language)}</li>)}</ul></div></div>
-        )}
-        {eligibility.reasons.length > 0 && eligibility.status !== 'eligible' && (
-          <div className="notice notice-warm"><CircleHelp size={18} /><div><strong>{tr('Check your eligibility', language)}</strong><ul>{eligibility.reasons.map((reason) => <li key={reason}>{tr(reason, language)}</li>)}</ul></div></div>
-        )}
+        <div className="detail-benefit"><span>{tr('Benefit', language)}</span><strong>{localized.benefit}</strong></div>
         <div className="detail-documents">
-          <h3><FileCheck2 size={18} /> {text('Required documents', 'आवश्यक दस्तावेज़')}</h3>
+          <h3>{text('Required documents', 'आवश्यक दस्तावेज़')}</h3>
           {listedDocuments.length > 0 ? (
             <>
-              <p className="document-guidance-note">{text('Scheme-specific documents and portal details recorded for this scheme. Confirm the current checklist on the official website; do not upload documents to Pahunch.', 'इस योजना के लिए दर्ज दस्तावेज़ और पोर्टल विवरण। आधिकारिक वेबसाइट पर वर्तमान सूची की पुष्टि करें; Pahunch पर दस्तावेज़ अपलोड न करें।')}</p>
-              <ul className="document-checklist">{listedDocuments.map(document => <li key={document}><Check size={16} />{document}</li>)}</ul>
+              <p className="document-guidance-note">{text('Check the official website for the current requirements. Do not upload documents to Pahunch.', 'वर्तमान आवश्यकताओं के लिए आधिकारिक वेबसाइट देखें। Pahunch पर दस्तावेज़ अपलोड न करें।')}</p>
+              <ul className="document-checklist">{listedDocuments.map(document => <li key={document}>{document}</li>)}</ul>
             </>
           ) : (
             <div className="document-verification-note">
@@ -492,7 +416,12 @@ function SchemeModal({ scheme, onClose, language = 'en', profile = {}, token, is
           )}
           {documentNotes.length > 0 && <p className="document-source-note"><strong>{text('Verification note', 'सत्यापन नोट')}:</strong> {documentNotes.join(' ')}</p>}
         </div>
-        {!isVolunteer && <VolunteerHelpRequest scheme={localized} token={token} language={language} />}
+        <div className="scheme-official-link">
+          <span className="scheme-source-label">{tr('Official application website', language)}</span>
+          {localized.source_url
+            ? <a className="button button-primary" href={localized.source_url} target="_blank" rel="noopener noreferrer">{tr('Open official website', language)} <ExternalLink size={16} /></a>
+            : <p>{tr('No official website has been added yet.', language)}</p>}
+        </div>
         <div className="detail-source-block">
           <span className="scheme-source-label">{tr('Application window', language)}</span>
           <strong>{applicationWindowLabels[localized.application_status] || applicationWindowLabels.not_stated}</strong>
@@ -504,9 +433,9 @@ function SchemeModal({ scheme, onClose, language = 'en', profile = {}, token, is
         </div>
         <p className="detail-footnote">{tr('Applying takes place on the official website. Pahunch does not submit or track your application.', language)}</p>
         <p className="detail-footnote">{tr('Requirements can change. Please confirm the latest details with the official government department.', language)}</p>
+        {!isVolunteer && <VolunteerHelpRequest scheme={localized} token={token} language={language} />}
         <div className="modal-actions">
           <button className="button button-outline" onClick={onClose}>{tr('Close', language)}</button>
-          {localized.source_url && <a className="button button-primary" href={localized.source_url} target="_blank" rel="noopener noreferrer">{tr('Open official website', language)} <ExternalLink size={16} /></a>}
         </div>
       </section>
     </div>
@@ -607,8 +536,68 @@ function CitizenHelpRequestsPanel({ token, revision = 0, currentUserId, language
     <section className="admin-panel citizen-help-requests">
       <div className="admin-panel-heading"><div><span className="eyebrow">{text('YOUR REQUESTS', 'आपके अनुरोध')}</span><h2>{text('Volunteer help status', 'स्वयंसेवक सहायता की स्थिति')}</h2><p>{text('Track requests you have sent for personal application guidance.', 'व्यक्तिगत आवेदन मार्गदर्शन के लिए भेजे गए अनुरोधों की स्थिति देखें।')}</p></div></div>
       {error && <div className="alert alert-error" role="alert">{error}</div>}
-      {requests.length ? <div className="volunteer-request-list">{requests.map(item => <article className="volunteer-task-card" key={item.id}><div className="help-request-information"><span className={`volunteer-task-status status-${item.status}`}>{text(({ open: 'Waiting for a volunteer', claimed: 'Volunteer assigned', completed: 'Completed', cancelled: 'Cancelled' })[item.status] || item.status, ({ open: 'स्वयंसेवक की प्रतीक्षा', claimed: 'स्वयंसेवक नियुक्त', completed: 'पूरा हुआ', cancelled: 'रद्द' })[item.status] || item.status)}</span><h3>{item.scheme_name}</h3><p className="help-request-detail">{item.message}</p>{item.volunteer_name && <p>{text('Assigned volunteer', 'नियुक्त स्वयंसेवक')}: <strong>{item.volunteer_name}</strong></p>}{['claimed', 'completed'].includes(item.status) && <button className="button button-outline" type="button" aria-expanded={activeChatId === item.id} onClick={() => setActiveChatId(activeChatId === item.id ? null : item.id)}>{text(activeChatId === item.id ? 'Close chat' : item.status === 'completed' ? 'View chat history' : 'Message volunteer', activeChatId === item.id ? 'चैट बंद करें' : item.status === 'completed' ? 'चैट इतिहास देखें' : 'स्वयंसेवक को संदेश दें')}</button>}{activeChatId === item.id && <HelpRequestChat requestId={item.id} token={token} currentUserId={currentUserId} readOnly={item.status === 'completed'} language={language} />}</div><button className="button button-outline help-request-delete" type="button" disabled={busyId === item.id} onClick={() => remove(item)}><Trash2 size={15} /> {busyId === item.id ? text('Deleting…', 'हटा रहे हैं…') : text('Delete request', 'अनुरोध हटाएँ')}</button></article>)}</div> : !error && <p className="admin-empty">{text('You have not requested volunteer help yet.', 'आपने अभी तक स्वयंसेवक से मदद नहीं माँगी है।')}</p>}
+      {requests.length ? <div className="volunteer-request-list">{requests.map(item => <article className="volunteer-task-card" key={item.id}>
+        <div className="help-request-information">
+          <span className={`volunteer-task-status status-${item.status}`}>{text(({ open: 'Waiting for a volunteer', claimed: 'Volunteer assigned', completed: 'Completed', cancelled: 'Cancelled' })[item.status] || item.status, ({ open: 'स्वयंसेवक की प्रतीक्षा', claimed: 'स्वयंसेवक नियुक्त', completed: 'पूरा हुआ', cancelled: 'रद्द' })[item.status] || item.status)}</span>
+          <h3>{item.scheme_name}</h3>
+          <p><strong>{text('Help topic', 'मदद का विषय')}:</strong> {helpTopicLabel(item.help_topic, language)}</p>
+          <p><strong>{text('Preferred language', 'पसंदीदा भाषा')}:</strong> {tr(languageOptions.find(option => option.code === item.preferred_language)?.label || 'English', language)}</p>
+          <p className="help-request-detail">{item.message}</p>
+          {item.volunteer_name && <p>{text('Assigned volunteer', 'नियुक्त स्वयंसेवक')}: <strong>{item.volunteer_name}</strong></p>}
+          {['claimed', 'completed'].includes(item.status) && <button className="button button-outline" type="button" aria-expanded={activeChatId === item.id} onClick={() => setActiveChatId(activeChatId === item.id ? null : item.id)}>{text(activeChatId === item.id ? 'Close chat' : item.status === 'completed' ? 'View chat history' : 'Message volunteer', activeChatId === item.id ? 'चैट बंद करें' : item.status === 'completed' ? 'चैट इतिहास देखें' : 'स्वयंसेवक को संदेश दें')}</button>}
+          {activeChatId === item.id && <HelpRequestChat requestId={item.id} token={token} currentUserId={currentUserId} readOnly={item.status === 'completed'} language={language} />}
+          {item.status === 'completed' && <HelpRequestFeedback item={item} token={token} language={language} onSubmitted={refresh} />}
+        </div>
+        <button className="button button-outline help-request-delete" type="button" disabled={busyId === item.id} onClick={() => remove(item)}><Trash2 size={15} /> {busyId === item.id ? text('Deleting…', 'हटा रहे हैं…') : text('Delete request', 'अनुरोध हटाएँ')}</button>
+      </article>)}</div> : !error && <p className="admin-empty">{text('You have not requested volunteer help yet.', 'आपने अभी तक स्वयंसेवक से मदद नहीं माँगी है।')}</p>}
     </section>
+  )
+}
+
+function HelpRequestFeedback({ item, token, language }) {
+  const [rating, setRating] = useState('')
+  const [comment, setComment] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [submitted, setSubmitted] = useState(false)
+  const text = english => tr(english, language)
+
+  async function submit(event) {
+    event.preventDefault()
+    if (!rating || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await request(`/help-requests/${item.id}/feedback`, {
+        method: 'POST',
+        body: JSON.stringify({ rating: Number(rating), comment }),
+      }, token)
+      setSubmitted(true)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (item.feedback_rating != null || submitted) {
+    return <p className="help-feedback-thanks" role="status">{text('Thank you for sharing your feedback.', 'अपनी प्रतिक्रिया साझा करने के लिए धन्यवाद।')}</p>
+  }
+
+  return (
+    <form className="help-request-feedback" onSubmit={submit}>
+      <label>{text('How helpful was this volunteer?', 'स्वयंसेवक की मदद कितनी उपयोगी रही?')}
+        <select required value={rating} onChange={event => setRating(event.target.value)}>
+          <option value="">{text('Choose a rating', 'रेटिंग चुनें')}</option>
+          {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>{value} / 5</option>)}
+        </select>
+      </label>
+      <label>{text('Anything you would like us to know? (optional)', 'क्या आप कुछ और बताना चाहेंगे? (वैकल्पिक)')}
+        <textarea maxLength="500" value={comment} onChange={event => setComment(event.target.value)} />
+      </label>
+      {error && <p className="assistant-error" role="alert">{error}</p>}
+      <button className="button button-outline" type="submit" disabled={busy || !rating}>{busy ? text('Sending…', 'भेज रहे हैं…') : text('Send feedback', 'प्रतिक्रिया भेजें')}</button>
+    </form>
   )
 }
 
@@ -617,12 +606,13 @@ function HelpRequestChat({ requestId, token, currentUserId, readOnly = false, la
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [connectionStatus, setConnectionStatus] = useState('connecting')
   const messagesEndRef = useRef(null)
   const text = english => tr(english, language)
   const refresh = useCallback(async () => {
     try {
       const response = await request(`/help-requests/${requestId}/messages`, {}, token)
-      setMessages(response.items)
+      setMessages(current => mergeHelpMessages(current, response.items))
       setError('')
     } catch (err) {
       setError(err.message)
@@ -631,9 +621,57 @@ function HelpRequestChat({ requestId, token, currentUserId, readOnly = false, la
 
   useEffect(() => {
     refresh()
-    const intervalId = window.setInterval(refresh, 10000)
-    return () => window.clearInterval(intervalId)
-  }, [refresh])
+    if (readOnly) return undefined
+
+    let active = true
+    let retryTimer
+    let retryDelay = 1000
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const socketUrl = `${protocol}//${window.location.host}${API}/help-requests/${requestId}/chat`
+    const connect = () => {
+      if (!active) return
+      const currentSocket = new WebSocket(socketUrl)
+      setConnectionStatus('connecting')
+      socketRef.current = currentSocket
+      currentSocket.onopen = () => currentSocket.send(JSON.stringify({ token }))
+      currentSocket.onmessage = event => {
+        let payload
+        try {
+          payload = JSON.parse(event.data)
+        } catch {
+          setError(tr('The live chat returned an invalid response.', language))
+          return
+        }
+        if (payload.type === 'ready') {
+          setMessages(current => mergeHelpMessages(current, payload.items || []))
+          setConnectionStatus('live')
+          setError('')
+          retryDelay = 1000
+        } else if (payload.type === 'message' && payload.item) {
+          setMessages(current => mergeHelpMessages(current, [payload.item]))
+        }
+      }
+      currentSocket.onerror = () => currentSocket.close()
+      currentSocket.onclose = () => {
+        if (!active) return
+        setConnectionStatus('reconnecting')
+        retryTimer = window.setTimeout(connect, retryDelay)
+        retryDelay = Math.min(retryDelay * 2, 15000)
+      }
+    }
+
+    const socketRef = { current: null }
+    connect()
+    const intervalId = window.setInterval(() => {
+      if (socketRef.current?.readyState !== WebSocket.OPEN) refresh()
+    }, 5000)
+    return () => {
+      active = false
+      window.clearTimeout(retryTimer)
+      window.clearInterval(intervalId)
+      socketRef.current?.close()
+    }
+  }, [language, readOnly, refresh, requestId, token])
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [messages])
@@ -649,7 +687,7 @@ function HelpRequestChat({ requestId, token, currentUserId, readOnly = false, la
         method: 'POST',
         body: JSON.stringify({ message }),
       }, token)
-      setMessages(current => [...current, sent].slice(-200))
+      setMessages(current => mergeHelpMessages(current, [sent]))
       setDraft('')
     } catch (err) {
       setError(err.message)
@@ -660,7 +698,7 @@ function HelpRequestChat({ requestId, token, currentUserId, readOnly = false, la
 
   return (
     <div className="help-chat">
-      <div className="help-chat-header"><div className="help-chat-header-mark"><MessageCircle size={16} /></div><div><strong>{text('Conversation')}</strong><span>{text('Private chat between you and the assigned participant')}</span></div><span className={`help-chat-status${readOnly ? ' is-closed' : ''}`}><i />{text(readOnly ? 'Closed' : 'Active')}</span></div>
+      <div className="help-chat-header"><div className="help-chat-header-mark"><MessageCircle size={16} /></div><div><strong>{text('Conversation')}</strong><span>{text('Private chat between you and the assigned participant')}</span></div><span className={`help-chat-status${readOnly ? ' is-closed' : connectionStatus === 'live' ? '' : ' is-reconnecting'}`}><i />{text(readOnly ? 'Closed' : connectionStatus === 'live' ? 'Live' : connectionStatus === 'connecting' ? 'Connecting' : 'Reconnecting')}</span></div>
       <div className="help-chat-messages" aria-live="polite">
         {messages.map(item => <article className={`help-chat-message${item.sender_user_id === currentUserId ? ' own-message' : ''}`} key={item.id}>
           <strong>{item.sender_user_id === currentUserId ? text('You') : item.sender_name}</strong>
@@ -684,6 +722,8 @@ function HelpRequestChat({ requestId, token, currentUserId, readOnly = false, la
 function CitizenHelpRequestForm({ schemes, token, onSubmitted, language = 'en' }) {
   const [helpSchemes, setHelpSchemes] = useState(schemes)
   const [schemeId, setSchemeId] = useState('')
+  const [helpTopic, setHelpTopic] = useState('')
+  const [preferredLanguage, setPreferredLanguage] = useState(language)
   const [message, setMessage] = useState('')
   const [consent, setConsent] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -711,9 +751,17 @@ function CitizenHelpRequestForm({ schemes, token, onSubmitted, language = 'en' }
     try {
       const result = await request('/help-requests', {
         method: 'POST',
-        body: JSON.stringify({ scheme_id: schemeId, message, contact_consent: consent }),
+        body: JSON.stringify({
+          scheme_id: schemeId,
+          help_topic: helpTopic,
+          preferred_language: preferredLanguage,
+          message,
+          contact_consent: consent,
+        }),
       }, token)
       setMessage('')
+      setHelpTopic('')
+      setPreferredLanguage(language)
       setConsent(false)
       setSuccess(result.status === 'claimed' && result.volunteer_name
         ? text(`Your request was assigned to ${result.volunteer_name}. They can now contact you.`, `${result.volunteer_name} को आपका अनुरोध सौंपा गया है। वे अब आपसे संपर्क कर सकते हैं।`)
@@ -731,17 +779,20 @@ function CitizenHelpRequestForm({ schemes, token, onSubmitted, language = 'en' }
       <div className="citizen-human-help-intro"><span className="eyebrow">{text('PERSON-TO-PERSON HELP', 'व्यक्तिगत सहायता')}</span><h2>{text('Would you like help from a person?', 'क्या आपको किसी व्यक्ति से मदद चाहिए?')}</h2><p>{text('Tell us what you need. We will automatically match you with an approved volunteer, who can guide you through the official application steps. You always submit the application yourself.', 'बताएँ कि आपको किस मदद की ज़रूरत है। हम आपको स्वीकृत स्वयंसेवक से जोड़ेंगे, जो आधिकारिक आवेदन चरणों में मार्गदर्शन करेगा। आवेदन आपको स्वयं जमा करना होगा।')}</p></div>
       {success && <p className="volunteer-success" role="status">{success}</p>}
       {error && <p className="assistant-error" role="alert">{error}</p>}
-      {helpSchemes.length ? <form className="citizen-human-help-form" onSubmit={submit}><label>{text('Which scheme do you need help with?', 'आपको किस योजना में मदद चाहिए?')}<select required value={schemeId} onChange={event => setSchemeId(event.target.value)}><option value="" disabled>{text('Select a scheme', 'योजना चुनें')}</option>{helpSchemes.map(scheme => <option key={scheme.id} value={scheme.id}>{scheme.name}</option>)}</select></label><label>{text('What help do you need?', 'आपको किस मदद की ज़रूरत है?')}<textarea required minLength="5" maxLength="1000" value={message} onChange={event => setMessage(event.target.value)} placeholder={text('For example, I need help understanding which documents to prepare.', 'उदाहरण: कौन से दस्तावेज़ तैयार करने हैं, इसमें मदद चाहिए।')} /></label><label className="volunteer-consent"><input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} /><span>{text('I agree to share my name, email, selected scheme, and message with the assigned volunteer so they can contact me.', 'मैं अपना नाम, ईमेल, चुनी हुई योजना और संदेश नियुक्त स्वयंसेवक के साथ साझा करने की सहमति देता/देती हूँ।')}</span></label><button className="button button-primary" type="submit" disabled={busy || !schemeId || !consent}>{busy ? text('Finding a volunteer…', 'स्वयंसेवक ढूँढ रहे हैं…') : text('Find me a volunteer', 'मेरे लिए स्वयंसेवक ढूँढें')}</button></form> : <p className="admin-empty">{text('No published schemes are available yet. Please check back soon.', 'अभी कोई प्रकाशित योजना उपलब्ध नहीं है। कृपया बाद में देखें।')}</p>}
+      {helpSchemes.length ? <form className="citizen-human-help-form" onSubmit={submit}><label>{text('Which scheme do you need help with?', 'आपको किस योजना में मदद चाहिए?')}<select required value={schemeId} onChange={event => setSchemeId(event.target.value)}><option value="" disabled>{text('Select a scheme', 'योजना चुनें')}</option>{helpSchemes.map(scheme => <option key={scheme.id} value={scheme.id}>{scheme.name}</option>)}</select></label><HelpRequestFields helpTopic={helpTopic} setHelpTopic={setHelpTopic} preferredLanguage={preferredLanguage} setPreferredLanguage={setPreferredLanguage} language={language} /><label>{text('What help do you need?', 'आपको किस मदद की ज़रूरत है?')}<textarea required minLength="5" maxLength="1000" value={message} onChange={event => setMessage(event.target.value)} placeholder={text('For example, I need help understanding which documents to prepare.', 'उदाहरण: कौन से दस्तावेज़ तैयार करने हैं, इसमें मदद चाहिए।')} /></label><label className="volunteer-consent"><input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} /><span>{text('I agree to share the scheme, help topic, preferred language, and message with approved volunteers, and my name and email with the volunteer assigned to me.', 'मैं योजना, मदद का विषय, पसंदीदा भाषा और संदेश स्वीकृत स्वयंसेवकों के साथ तथा अपना नाम और ईमेल नियुक्त स्वयंसेवक के साथ साझा करने के लिए सहमत हूँ।')}</span></label><button className="button button-primary" type="submit" disabled={busy || !schemeId || !helpTopic || !consent}>{busy ? text('Finding a volunteer…', 'स्वयंसेवक ढूँढ रहे हैं…') : text('Find me a volunteer', 'मेरे लिए स्वयंसेवक ढूँढें')}</button></form> : <p className="admin-empty">{text('No published schemes are available yet. Please check back soon.', 'अभी कोई प्रकाशित योजना उपलब्ध नहीं है। कृपया बाद में देखें।')}</p>}
     </section>
   )
 }
 
-function VolunteerRequestsPanel({ token, currentUserId, language = 'en' }) {
+function VolunteerRequestsPanel({ token, currentUserId, volunteerName, language = 'en' }) {
   const [requests, setRequests] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [activeChatId, setActiveChatId] = useState(null)
   const text = english => tr(english, language)
+  const activeRequests = requests.filter(item => item.status === 'claimed')
+  const waitingRequests = requests.filter(item => item.status === 'open')
+  const completedRequests = requests.filter(item => item.status === 'completed')
 
   const refresh = useCallback(async () => {
     try {
@@ -771,11 +822,52 @@ function VolunteerRequestsPanel({ token, currentUserId, language = 'en' }) {
     }
   }
 
+  function renderRequest(item, compact = false) {
+    return <article className={`volunteer-task-card${compact ? ' is-compact' : ''}`} key={item.id}>
+      <div className="volunteer-request-information">
+        <span className={`volunteer-task-status status-${item.status}`}>{text(({ open: 'Waiting', claimed: 'In progress', completed: 'Completed' })[item.status] || item.status, ({ open: 'प्रतीक्षा में', claimed: 'जारी है', completed: 'पूरा हुआ' })[item.status] || item.status)}</span>
+        <h3>{item.scheme_name}</h3>
+        <p><strong>{text('Help topic', 'मदद का विषय')}:</strong> {helpTopicLabel(item.help_topic, language)}</p>
+        {!compact && <p><strong>{text('Preferred language', 'पसंदीदा भाषा')}:</strong> {tr(languageOptions.find(option => option.code === item.preferred_language)?.label || 'English', language)}</p>}
+        {!compact && <p className="help-request-detail"><strong>{text('Help needed', 'मदद का विवरण')}:</strong> {item.message}</p>}
+        {item.citizen_name && <div className="volunteer-citizen-details"><strong>{text('Citizen details', 'नागरिक का विवरण')}</strong><span>{item.citizen_name}</span>{item.citizen_email && <span>{item.citizen_email}</span>}</div>}
+        {['claimed', 'completed'].includes(item.status) && <button className="button button-outline" type="button" aria-expanded={activeChatId === item.id} onClick={() => setActiveChatId(activeChatId === item.id ? null : item.id)}>{text(activeChatId === item.id ? 'Close chat' : item.status === 'completed' ? 'View chat history' : 'Chat with citizen', activeChatId === item.id ? 'चैट बंद करें' : item.status === 'completed' ? 'चैट इतिहास देखें' : 'नागरिक से चैट करें')}</button>}
+        {activeChatId === item.id && <HelpRequestChat requestId={item.id} token={token} currentUserId={currentUserId} readOnly={item.status === 'completed'} language={language} />}
+      </div>
+      {item.status === 'open' && <div className="help-request-actions"><button className="button button-primary" type="button" disabled={busy} onClick={() => act(item, 'claim')}>{text('Take request', 'अनुरोध लें')}</button></div>}
+      {item.status === 'claimed' && <div className="help-request-actions"><button className="button button-primary" type="button" disabled={busy} onClick={() => act(item, 'complete')}>{text('Mark complete', 'पूरा हुआ चिह्नित करें')}</button></div>}
+    </article>
+  }
+
   return (
-    <section className="admin-panel volunteer-tasks">
-      <div className="admin-panel-heading"><div><span className="eyebrow">{text('VOLUNTEER DESK', 'स्वयंसेवक डेस्क')}</span><h2><HeartHandshake size={19} /> {text('People requesting help', 'मदद माँगने वाले लोग')}</h2><p>{text('Open requests show only the scheme and help message. Contact details are revealed only after you claim a request, with the citizen’s consent.', 'खुले अनुरोध में केवल योजना और मदद का संदेश दिखता है। नागरिक की सहमति से अनुरोध लेने के बाद ही संपर्क विवरण दिखते हैं।')}</p></div></div>
+    <section className="volunteer-dashboard">
+      <header className="volunteer-dashboard-welcome">
+        <div><span className="eyebrow">{text('VOLUNTEER DESK', 'स्वयंसेवक डेस्क')}</span><h2>{text('Thanks for being here', 'आपका साथ देने के लिए धन्यवाद')}{volunteerName ? `, ${volunteerName.split(' ')[0]}` : ''}</h2><p>{text('Your time helps people take the next step with confidence. Here is what needs your attention today.', 'आपका समय लोगों को आत्मविश्वास के साथ अगला कदम उठाने में मदद करता है। आज के अनुरोध यहाँ देखें।')}</p></div>
+        <div className="volunteer-welcome-mark"><HeartHandshake size={26} /><span>{text('People-first support', 'लोगों के लिए सहायता')}</span></div>
+      </header>
       {error && <div className="alert alert-error" role="alert"><CircleHelp size={16} />{error}<button type="button" className="button button-outline" onClick={refresh}>{text('Retry', 'फिर कोशिश करें')}</button></div>}
-      {requests.length ? <div className="volunteer-request-list">{requests.map(item => <article className="volunteer-task-card" key={item.id}><div className="volunteer-request-information"><span className={`volunteer-task-status status-${item.status}`}>{text(({ open: 'Open request', claimed: 'Assigned to you', completed: 'Completed' })[item.status] || item.status, ({ open: 'खुला अनुरोध', claimed: 'आपको सौंपा गया', completed: 'पूरा हुआ' })[item.status] || item.status)}</span><h3>{item.scheme_name}</h3><p className="help-request-detail"><strong>{text('Help needed', 'मदद का विवरण')}:</strong> {item.message}</p>{item.citizen_name && <div className="volunteer-citizen-details"><strong>{text('Citizen details', 'नागरिक का विवरण')}</strong><span>{item.citizen_name}</span>{item.citizen_email && <span>{item.citizen_email}</span>}</div>}{['claimed', 'completed'].includes(item.status) && <button className="button button-outline" type="button" aria-expanded={activeChatId === item.id} onClick={() => setActiveChatId(activeChatId === item.id ? null : item.id)}>{text(activeChatId === item.id ? 'Close chat' : item.status === 'completed' ? 'View chat history' : 'Chat with citizen', activeChatId === item.id ? 'चैट बंद करें' : item.status === 'completed' ? 'चैट इतिहास देखें' : 'नागरिक से चैट करें')}</button>}{activeChatId === item.id && <HelpRequestChat requestId={item.id} token={token} currentUserId={currentUserId} readOnly={item.status === 'completed'} language={language} />}</div><div className="help-request-actions">{item.status === 'open' && <button className="button button-primary" type="button" disabled={busy} onClick={() => act(item, 'claim')}>{text('Take request', 'अनुरोध लें')}</button>}{item.status === 'claimed' && <button className="button button-primary" type="button" disabled={busy} onClick={() => act(item, 'complete')}>{text('Mark complete', 'पूरा हुआ चिह्नित करें')}</button>}</div></article>)}</div> : !error && <p className="admin-empty">{text('No help requests are waiting right now.', 'अभी कोई मदद अनुरोध उपलब्ध नहीं है।')}</p>}
+      <div className="volunteer-stats">
+        <article className="volunteer-stat-card"><span className="volunteer-stat-icon"><MessageCircle size={18} /></span><div><span>{text('In progress', 'जारी अनुरोध')}</span><strong>{activeRequests.length}</strong></div><small>{text('Requests assigned to you', 'आपको सौंपे गए अनुरोध')}</small></article>
+        <article className="volunteer-stat-card"><span className="volunteer-stat-icon is-warm"><Users size={18} /></span><div><span>{text('Waiting', 'प्रतीक्षा में')}</span><strong>{waitingRequests.length}</strong></div><small>{text('Requests in the shared queue', 'साझा सूची में अनुरोध')}</small></article>
+        <article className="volunteer-stat-card"><span className="volunteer-stat-icon is-complete"><CheckCircle2 size={18} /></span><div><span>{text('Completed', 'पूरे हुए')}</span><strong>{completedRequests.length}</strong></div><small>{text('Help requests you have closed', 'आपके पूरे किए अनुरोध')}</small></article>
+      </div>
+      <div className="volunteer-dashboard-grid">
+        <section className="volunteer-dashboard-section">
+          <div className="volunteer-section-heading"><div><span>{text('YOUR WORK', 'आपके अनुरोध')}</span><h3>{text('Requests in progress', 'जारी अनुरोध')}</h3></div><strong>{activeRequests.length}</strong></div>
+          {activeRequests.length ? <div className="volunteer-request-list">{activeRequests.map(item => renderRequest(item))}</div> : <div className="volunteer-empty"><MessageCircle size={21} /><strong>{text('You are all caught up', 'अभी कोई अनुरोध नहीं')}</strong><p>{text('New requests assigned to you will appear here.', 'आपको सौंपे गए नए अनुरोध यहाँ दिखाई देंगे।')}</p></div>}
+        </section>
+        <aside className="volunteer-dashboard-side">
+          <section className="volunteer-dashboard-section">
+            <div className="volunteer-section-heading"><div><span>{text('SHARED QUEUE', 'साझा सूची')}</span><h3>{text('Waiting requests', 'प्रतीक्षा कर रहे अनुरोध')}</h3></div><strong>{waitingRequests.length}</strong></div>
+            {waitingRequests.length ? <div className="volunteer-request-list">{waitingRequests.map(item => renderRequest(item, true))}</div> : <p className="volunteer-side-empty">{text('No requests are waiting right now.', 'अभी कोई अनुरोध प्रतीक्षा में नहीं है।')}</p>}
+          </section>
+          <section className="volunteer-dashboard-section">
+            <div className="volunteer-section-heading"><div><span>{text('RECENT ACTIVITY', 'हाल की गतिविधि')}</span><h3>{text('Recently completed', 'हाल ही में पूरे हुए')}</h3></div></div>
+            {completedRequests.length ? <div className="volunteer-request-list">{completedRequests.slice(0, 3).map(item => renderRequest(item, true))}</div> : <p className="volunteer-side-empty">{text('Completed requests will show here.', 'पूरे हुए अनुरोध यहाँ दिखाई देंगे।')}</p>}
+          </section>
+          <section className="volunteer-guidance-card"><span><ShieldCheck size={18} /></span><div><strong>{text('A safe space to ask for help', 'सुरक्षित सहायता')}</strong><p>{text('Keep conversations respectful. Never ask for passwords, one-time codes, or payment.', 'बातचीत सम्मानजनक रखें। पासवर्ड, OTP या भुगतान की जानकारी कभी न माँगें।')}</p></div></section>
+        </aside>
+      </div>
     </section>
   )
 }
@@ -826,7 +918,7 @@ function Profile({ profile, onSave, busy, language = 'en' }) {
         <form className="profile-form" onSubmit={submit}>
           <label>{tr('Age', language)} *<input required type="number" min="0" max="120" value={form.age ?? ''} onChange={event => change('age', event.target.value)} placeholder={tr('Your age', language)} /></label>
           <label>{tr('Annual household income (₹)', language)} *<input required type="number" min="0" value={form.annual_income ?? ''} onChange={event => change('annual_income', event.target.value)} placeholder="e.g. 250000" /></label>
-          <label>{tr('State / Union Territory', language)} *<select required value={form.state || ''} onChange={event => change('state', event.target.value)}><option value="">{tr('Choose your state', language)}</option>{['Andaman and Nicobar Islands', 'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chandigarh', 'Chhattisgarh', 'Dadra and Nagar Haveli and Daman and Diu', 'Delhi', 'Goa', 'Gujarat', 'Haryana', 'Himachal Pradesh', 'Jammu and Kashmir', 'Jharkhand', 'Karnataka', 'Kerala', 'Ladakh', 'Lakshadweep', 'Madhya Pradesh', 'Maharashtra', 'Manipur', 'Meghalaya', 'Mizoram', 'Nagaland', 'Odisha', 'Puducherry', 'Punjab', 'Rajasthan', 'Sikkim', 'Tamil Nadu', 'Telangana', 'Tripura', 'Uttar Pradesh', 'Uttarakhand', 'West Bengal'].map(state => <option key={state}>{state}</option>)}</select></label>
+          <label>{tr('State / Union Territory', language)} *<select required value={form.state || ''} onChange={event => change('state', event.target.value)}><option value="">{tr('Choose your state', language)}</option>{indianStates.map(state => <option key={state}>{state}</option>)}</select></label>
           <label>{tr('Social category', language)}<select value={form.category || ''} onChange={event => change('category', event.target.value)}><option value="">{tr('Choose a category', language)}</option>{['General', 'OBC', 'SC', 'ST', 'Other'].map(category => <option key={category}>{category}</option>)}</select></label>
           <label>{tr('Gender', language)}<select value={form.gender || ''} onChange={event => change('gender', event.target.value)}><option value="">{tr('Prefer not to say', language)}</option>{['female', 'male', 'other'].map(gender => <option key={gender} value={gender}>{tr(gender[0].toUpperCase() + gender.slice(1), language)}</option>)}</select></label>
           <div className="profile-save-row"><span><ShieldCheck size={15} /> {tr('Your profile is private and used only for matching.', language)}</span><button className="button button-primary" disabled={busy}>{busy ? tr('Saving…', language) : tr(saved ? 'Saved' : 'Save details', language)}{saved ? <Check size={16} /> : <ArrowRight size={16} />}</button></div>
@@ -840,6 +932,8 @@ function Profile({ profile, onSave, busy, language = 'en' }) {
 function AssistantVolunteerRequest({ token, schemes, language, onSubmitted }) {
   const [availableSchemes, setAvailableSchemes] = useState(schemes)
   const [schemeId, setSchemeId] = useState('')
+  const [helpTopic, setHelpTopic] = useState('')
+  const [preferredLanguage, setPreferredLanguage] = useState(language)
   const [message, setMessage] = useState('')
   const [consent, setConsent] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -864,6 +958,8 @@ function AssistantVolunteerRequest({ token, schemes, language, onSubmitted }) {
         method: 'POST',
         body: JSON.stringify({
           scheme_id: schemeId,
+          help_topic: helpTopic,
+          preferred_language: preferredLanguage,
           message: message.trim(),
           contact_consent: true,
         }),
@@ -886,10 +982,11 @@ function AssistantVolunteerRequest({ token, schemes, language, onSubmitted }) {
         : availableSchemes.length
           ? <form onSubmit={submit}>
             <label>{tr('Choose the scheme', language)}<select required value={schemeId} onChange={event => setSchemeId(event.target.value)}><option value="">{tr('Select a scheme', language)}</option>{availableSchemes.map(scheme => <option key={scheme.id} value={scheme.id}>{scheme.name}</option>)}</select></label>
+            <HelpRequestFields helpTopic={helpTopic} setHelpTopic={setHelpTopic} preferredLanguage={preferredLanguage} setPreferredLanguage={setPreferredLanguage} language={language} />
             <label>{tr('What step would you like help with?', language)}<textarea required minLength="5" maxLength="1000" value={message} onChange={event => setMessage(event.target.value)} placeholder={tr('For example, help me understand the documents needed.', language)} /></label>
-            <label className="assistant-consent"><input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} /><span>{tr('I agree to share my name, email, scheme, and message with the assigned volunteer.', language)}</span></label>
+            <label className="assistant-consent"><input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} /><span>{tr('I agree to share the scheme, help topic, preferred language, and message with approved volunteers, and my name and email with the volunteer assigned to me.', language)}</span></label>
             {error && <p className="assistant-error" role="alert">{error}</p>}
-            <button className="button button-primary" disabled={busy || !schemeId || !consent}>{busy ? tr('Finding a volunteer…', language) : tr('Request volunteer help', language)}</button>
+            <button className="button button-primary" disabled={busy || !schemeId || !helpTopic || !consent}>{busy ? tr('Finding a volunteer…', language) : tr('Request volunteer help', language)}</button>
           </form>
           : <p>{error || tr('There are no published schemes available for a help request yet.', language)}</p>}
     </section>
@@ -1076,13 +1173,13 @@ function schemeSourceBadge(scheme, language) {
   if (scheme.catalog_source === 'dataset_import') {
     return { label: tr('Dataset import', language), tone: '#f3e8ff', text: '#581c87', border: '#d8b4fe' }
   }
-  if (scheme.catalog_source === 'official_feed') {
-    return { label: tr('Official feed', language), tone: '#fff7ed', text: '#9a3412', border: '#fdba74' }
+  if (scheme.catalog_source === 'web_scrape') {
+    return { label: tr('Web-discovered', language), tone: '#eff6ff', text: '#1d4ed8', border: '#bfdbfe' }
   }
   return { label: tr('Manual entry', language), tone: '#ecfdf5', text: '#14532d', border: '#86efac' }
 }
 
-function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], discoveryFeeds = [], onCreated, onImported, onSourceChecked, onDiscoveryScanned, onFeedsChanged, onDeleted, onReviewed, language = 'en' }) {
+function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], registeredSources = [], onCreated, onImported, onSourceChecked, onSourcesChanged, onDeleted, onReviewed, language = 'en' }) {
   const [formOpen, setFormOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [importItems, setImportItems] = useState([])
@@ -1090,10 +1187,12 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
   const [importing, setImporting] = useState(false)
   const [saving, setSaving] = useState(false)
   const [checkingSources, setCheckingSources] = useState(false)
-  const [addingFeed, setAddingFeed] = useState(false)
-  const [scanningFeeds, setScanningFeeds] = useState(false)
-  const [feedName, setFeedName] = useState('')
-  const [feedUrl, setFeedUrl] = useState('')
+  const [addingSource, setAddingSource] = useState(false)
+  const [sourceName, setSourceName] = useState('')
+  const [sourceUrl, setSourceUrl] = useState('')
+  const [sourceType, setSourceType] = useState('webpage')
+  const [sourceLevel, setSourceLevel] = useState('central')
+  const [sourceState, setSourceState] = useState('')
   const [error, setError] = useState('')
   const [editingId, setEditingId] = useState(null)
   const [reviewingId, setReviewingId] = useState(null)
@@ -1170,44 +1269,46 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
       setCheckingSources(false)
     }
   }
-  async function addOfficialFeed(event) {
+  async function addSchemeSource(event) {
     event.preventDefault()
-    setAddingFeed(true)
+    setAddingSource(true)
     setError('')
     try {
-      const feed = await request('/admin/schemes/discovery-feeds', {
+      const source = await request('/admin/scheme-sources', {
         method: 'POST',
-        body: JSON.stringify({ name: feedName, feed_url: feedUrl }),
+        body: JSON.stringify({
+          name: sourceName,
+          source_url: sourceUrl,
+          source_type: sourceType,
+          government_level: sourceLevel,
+          region_code: sourceLevel === 'central' ? 'IN' : sourceState ? (indianStates.find(state => state === sourceState) ? sourceState : 'IN') : 'IN',
+          state: sourceState,
+          district: '',
+          department: '',
+          monitoring_interval_hours: 168,
+          active: true,
+        }),
       }, token)
-      setFeedName('')
-      setFeedUrl('')
-      onFeedsChanged?.([...discoveryFeeds, feed])
+      setSourceName('')
+      setSourceUrl('')
+      setSourceType('webpage')
+      setSourceLevel('central')
+      setSourceState('')
+      onSourcesChanged?.([...registeredSources, source])
     } catch (err) {
       setError(err.message)
     } finally {
-      setAddingFeed(false)
+      setAddingSource(false)
     }
   }
-  async function removeOfficialFeed(feed) {
-    if (!window.confirm(text('Remove this feed? Draft candidates already found will be kept.', 'यह फ़ीड हटाएँ? इससे मिले प्रारूप सुरक्षित रहेंगे।'))) return
+  async function removeSchemeSource(source) {
+    if (!window.confirm(text('Stop monitoring this source? Scan history and draft candidates will be kept.', 'इस स्रोत की निगरानी रोकें? स्कैन इतिहास और प्रारूप सुरक्षित रहेंगे।'))) return
     setError('')
     try {
-      await request(`/admin/schemes/discovery-feeds/${encodeURIComponent(feed.id)}`, { method: 'DELETE' }, token)
-      onFeedsChanged?.(discoveryFeeds.filter(item => item.id !== feed.id))
+      await request(`/admin/scheme-sources/${encodeURIComponent(source.id)}`, { method: 'DELETE' }, token)
+      onSourcesChanged?.(registeredSources.filter(item => item.id !== source.id))
     } catch (err) {
       setError(err.message)
-    }
-  }
-  async function discoverOfficialSchemes() {
-    setScanningFeeds(true)
-    setError('')
-    try {
-      const result = await request('/admin/schemes/discover-from-feeds', { method: 'POST' }, token)
-      onDiscoveryScanned?.(result)
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setScanningFeeds(false)
     }
   }
   function editScheme(scheme) {
@@ -1381,24 +1482,26 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
             {!sourceChecks.some(item => item.changed || item.last_error) && <p className="source-check-empty">{sourceChecks.some(item => item.last_checked_at) ? text('No source changes or errors are flagged.', 'स्रोत में कोई बदलाव या त्रुटि नहीं है।') : text('No check has run yet. Use “Check sources now” to establish a baseline.', 'अभी कोई जाँच नहीं हुई है। प्रारंभिक जाँच के लिए “अभी स्रोत जाँचें” चुनें।')}</p>}
             </div>}
         </section>
-        <section className="source-check-panel" aria-label={text('Official scheme announcement feeds', 'आधिकारिक योजना घोषणा फ़ीड')}>
+        <section className="source-check-panel" aria-label={text('Official website discovery', 'आधिकारिक वेबसाइट खोज')}>
           <div className="source-check-heading">
-            <div><strong>{text('Discover candidates from official feeds', 'आधिकारिक फ़ीड से योजनाएँ खोजें')}</strong><p>{text('Add an RSS/Atom feed published on a .gov.in or .nic.in domain. Matching announcements become admin-only drafts; Pahunch does not invent eligibility or documents, and never publishes them automatically.', '.gov.in या .nic.in डोमेन पर प्रकाशित RSS/Atom फ़ीड जोड़ें। मेल खाने वाली घोषणाएँ केवल व्यवस्थापक के प्रारूप बनेंगी; Pahunch पात्रता या दस्तावेज़ नहीं गढ़ता और अपने-आप प्रकाशित नहीं करता।')}</p></div>
-            <button type="button" className="button button-outline" onClick={discoverOfficialSchemes} disabled={scanningFeeds || !discoveryFeeds.length}><RefreshCw size={15} className={scanningFeeds ? 'source-check-spinning' : ''} />{scanningFeeds ? text('Scanning feeds…', 'फ़ीड जाँची जा रही हैं…') : text('Scan feeds now', 'अभी फ़ीड जाँचें')}</button>
+            <div><strong>{text('Discover schemes by web scraping', 'वेब स्क्रैपिंग से योजनाएँ खोजें')}</strong><p>{text('Register approved government webpages, PDFs, APIs, or sitemaps. Pahunch follows scheme links on the same approved host, respects robots.txt and rate limits, and sends only unverified candidates to the review queue.', 'स्वीकृत सरकारी वेबपेज, PDF, API या साइटमैप पंजीकृत करें। Pahunch उसी स्वीकृत होस्ट पर योजना लिंक्स का अनुसरण करता है, robots.txt और दर सीमा का पालन करता है, और असत्यापित अभ्यर्थियों को केवल समीक्षा कतार में भेजता है।')}</p></div>
           </div>
-          <form className="discovery-feed-form" onSubmit={addOfficialFeed}>
-            <label>{text('Feed name', 'फ़ीड का नाम')}<input required minLength="2" maxLength="100" value={feedName} onChange={event => setFeedName(event.target.value)} placeholder={text('e.g. Ministry announcements', 'उदाहरण: मंत्रालय घोषणाएँ')} /></label>
-            <label>{text('Official RSS/Atom feed URL', 'आधिकारिक RSS/Atom फ़ीड URL')}<input required type="url" maxLength="500" value={feedUrl} onChange={event => setFeedUrl(event.target.value)} placeholder="https://department.gov.in/feed.xml" /></label>
-            <button className="button button-primary" disabled={addingFeed}><Plus size={15} />{addingFeed ? text('Adding…', 'जोड़ा जा रहा है…') : text('Add official feed', 'आधिकारिक फ़ीड जोड़ें')}</button>
+          <form className="discovery-feed-form" onSubmit={addSchemeSource}>
+            <label>{text('Source name', 'स्रोत का नाम')}<input required minLength="2" maxLength="100" value={sourceName} onChange={event => setSourceName(event.target.value)} placeholder={text('e.g. Punjab scheme directory', 'उदाहरण: पंजाब योजना निर्देशिका')} /></label>
+            <label>{text('Official HTTPS URL', 'आधिकारिक HTTPS URL')}<input required type="url" maxLength="1000" value={sourceUrl} onChange={event => setSourceUrl(event.target.value)} placeholder="https://department.gov.in/schemes" /></label>
+            <label>{text('Source type', 'स्रोत प्रकार')}<select value={sourceType} onChange={event => setSourceType(event.target.value)}><option value="webpage">Webpage</option><option value="sitemap">Sitemap</option><option value="pdf">PDF</option><option value="api">API</option></select></label>
+            <label>{text('Coverage', 'क्षेत्र')}<select value={sourceLevel} onChange={event => setSourceLevel(event.target.value)}><option value="central">National</option><option value="state">State</option><option value="ut">Union Territory</option></select></label>
+            {sourceLevel !== 'central' && <label>{text('State / UT', 'राज्य / केंद्र शासित प्रदेश')}<select value={sourceState} onChange={event => setSourceState(event.target.value)}><option value="">Select</option>{indianStates.map(state => <option key={state} value={state}>{state}</option>)}</select></label>}
+            <button className="button button-primary" disabled={addingSource}><Plus size={15} />{addingSource ? text('Adding…', 'जोड़ा जा रहा है…') : text('Register source', 'स्रोत पंजीकृत करें')}</button>
           </form>
-          {discoveryFeeds.length
-            ? <div className="source-check-list">{discoveryFeeds.map(feed => (
-              <div className={`source-check-item${feed.last_error ? ' discovery-feed-error' : ' discovery-feed-ok'}`} key={feed.id}>
-                <span><strong>{feed.name}</strong><small>{feed.last_error || (feed.last_checked_at ? `${text('Last scanned', 'अंतिम जाँच')}: ${new Date(feed.last_checked_at).toLocaleString(({ en: 'en-IN', hi: 'hi-IN', pa: 'pa-IN' })[language] || 'en-IN')}` : text('Not scanned yet', 'अभी जाँच नहीं हुई'))}</small></span>
-                <span className="discovery-feed-actions"><a href={feed.feed_url} target="_blank" rel="noopener noreferrer" aria-label={text(`Open ${feed.name} feed`, `${feed.name} फ़ीड खोलें`)}><ExternalLink size={15} /></a><button type="button" className="icon-button admin-delete" aria-label={text(`Remove ${feed.name}`, `${feed.name} हटाएँ`)} onClick={() => removeOfficialFeed(feed)}><Trash2 size={15} /></button></span>
+          {registeredSources.length
+            ? <div className="source-check-list">{registeredSources.map(source => (
+              <div className={`source-check-item${source.last_error ? ' discovery-feed-error' : ' discovery-feed-ok'}`} key={source.id}>
+                <span><strong>{source.name}</strong><small>{source.source_type} · {source.state || text('National', 'राष्ट्रीय')} · {source.last_error || (source.last_checked_at ? `${text('Last scanned', 'अंतिम जाँच')}: ${new Date(source.last_checked_at).toLocaleString(({ en: 'en-IN', hi: 'hi-IN', pa: 'pa-IN' })[language] || 'en-IN')}` : text('Not scanned yet', 'अभी जाँच नहीं हुई'))}</small></span>
+                <span className="discovery-feed-actions"><a href={source.source_url} target="_blank" rel="noopener noreferrer" aria-label={text(`Open ${source.name}`, `${source.name} खोलें`)}><ExternalLink size={15} /></a><button type="button" className="icon-button admin-delete" aria-label={text(`Remove ${source.name}`, `${source.name} हटाएँ`)} onClick={() => removeSchemeSource(source)}><Trash2 size={15} /></button></span>
               </div>
             ))}</div>
-            : <p className="source-check-empty">{text('No discovery feeds configured. Add an official RSS/Atom feed to start finding announcement candidates.', 'कोई खोज फ़ीड सेट नहीं है। घोषणाएँ खोजने के लिए आधिकारिक RSS/Atom फ़ीड जोड़ें।')}</p>}
+            : <p className="source-check-empty">{text('No web sources configured. Register an official scheme directory or sitemap to start discovery.', 'कोई वेब स्रोत सेट नहीं है। खोज शुरू करने के लिए आधिकारिक योजना निर्देशिका या साइटमैप पंजीकृत करें।')}</p>}
         </section>
         {formOpen && <form className="admin-scheme-form" onSubmit={submit}>
           <h3 className="admin-field-wide">{editingId ? text('Edit scheme', 'योजना संपादित करें') : text('Add scheme', 'योजना जोड़ें')}</h3>
@@ -1423,25 +1526,25 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
           <div className="admin-form-actions"><button type="button" className="button button-outline" onClick={() => { setFormOpen(false); setEditingId(null); setForm(emptyForm) }}>{tr('Close', language)}</button><button className="button button-primary" disabled={saving}>{saving ? text('Saving…', 'सहेजा जा रहा है…') : editingId ? text('Save changes', 'बदलाव सहेजें') : text('Save scheme', 'योजना सहेजें')}</button></div>
         </form>}
 
-        <div style={{ marginBottom: '1rem', padding: '0.9rem', borderRadius: '0.9rem', border: '1px solid #dbeafe', background: '#eff6ff' }}>
-          <strong>{text('Review queue', 'समीक्षा कतार')}</strong>
-          <div style={{ marginTop: '0.6rem', display: 'grid', gap: '0.5rem' }}>
+        <section className="admin-review-queue" aria-label={text('Scheme review queue', 'योजना समीक्षा कतार')}>
+          <div className="admin-review-heading"><strong>{text('Review queue', 'समीक्षा कतार')}</strong><span>{queue.length} {text('items need attention', 'योजनाओं पर ध्यान देना है')}</span></div>
+          <div className="admin-review-items">
             {queue.length ? queue.map(scheme => (
-              <div key={scheme.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', background: '#fff', padding: '0.6rem 0.75rem', borderRadius: '0.75rem', border: '1px solid #dbeafe' }}>
-                <div>
+              <div key={scheme.id} className="admin-review-item">
+                <div className="admin-review-copy">
                   <strong>{scheme.name}</strong>
-                  <div style={{ color: '#4b5563', fontSize: '0.8rem' }}>{statusMeta[scheme.status]?.label || scheme.status}</div>
-                  {scheme.catalog_source === 'official_feed' && <div style={{ color: '#9a3412', fontSize: '0.75rem', marginTop: '0.25rem' }}>{text('Announcement lead — verify details and edit placeholders before publishing.', 'घोषणा संकेत — प्रकाशित करने से पहले विवरण जाँचें और प्लेसहोल्डर बदलें।')}</div>}
+                  <span className={`admin-status-tag status-${scheme.status}`}>{statusMeta[scheme.status]?.label || scheme.status}</span>
+                  {scheme.catalog_source === 'web_scrape' && <small className="admin-review-warning">{text('Web-discovered — verify details before publishing.', 'वेब से मिला — प्रकाशित करने से पहले विवरण जाँचें।')}</small>}
                 </div>
                 <button className="button button-outline" type="button" onClick={() => { setReviewingId(reviewingId === scheme.id ? null : scheme.id); setReviewAction(scheme.status === 'published' ? 'deactivate' : 'approve'); setReviewNotes(''); setError('') }}>{text('Review', 'समीक्षा')}</button>
               </div>
-            )) : <div style={{ color: '#4b5563' }}>{text('No schemes are waiting for review.', 'समीक्षा के लिए कोई योजना लंबित नहीं है।')}</div>}
+            )) : <div className="admin-review-empty">{text('No schemes are waiting for review.', 'समीक्षा के लिए कोई योजना लंबित नहीं है।')}</div>}
           </div>
-        </div>
+        </section>
 
         <div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>{text('Scheme', 'योजना')}</th><th>{text('Status', 'स्थिति')}</th><th>{text('Category', 'श्रेणी')}</th><th>{text('Department', 'विभाग')}</th><th>{text('Eligibility rules', 'पात्रता नियम')}</th><th>{text('Source / official site', 'स्रोत / आधिकारिक साइट')}</th><th>{text('Action', 'कार्रवाई')}</th></tr></thead><tbody>{schemes.map(scheme => {
           const sourceBadge = schemeSourceBadge(scheme, language)
-          return <tr key={scheme.id}><td><strong>{scheme.name}</strong><span style={{ display: 'inline-flex', width: 'fit-content', marginTop: '0.3rem', padding: '0.2rem 0.5rem', borderRadius: 999, background: sourceBadge.tone, color: sourceBadge.text, border: `1px solid ${sourceBadge.border}`, fontSize: '0.68rem', fontWeight: 700 }}>{sourceBadge.label}</span><small>{scheme.documents?.length || 0} {text('required documents', 'ज़रूरी दस्तावेज़')}</small></td><td><span style={{ display: 'inline-block', padding: '0.25rem 0.5rem', borderRadius: 999, background: statusMeta[scheme.status]?.color || '#9ca3af', color: '#fff', fontWeight: 600, fontSize: '0.72rem' }}>{statusMeta[scheme.status]?.label || scheme.status || text('Draft', 'प्रारूप')}</span></td><td>{text(scheme.category, ({ Agriculture: 'कृषि', Education: 'शिक्षा', Healthcare: 'स्वास्थ्य', Housing: 'आवास', Business: 'व्यवसाय', 'Social welfare': 'सामाजिक कल्याण', Other: 'अन्य' })[scheme.category] || scheme.category)}</td><td>{scheme.department}</td><td>{[scheme.max_income != null && `≤ ₹${Number(scheme.max_income).toLocaleString('en-IN')}`, scheme.min_age != null && `${text('age', 'उम्र')} ${scheme.min_age}+`, scheme.max_age != null && `${text('age', 'उम्र')} ≤${scheme.max_age}`, ...(Array.isArray(scheme.states) ? scheme.states : [])].filter(Boolean).join(', ') || text('No limits set', 'कोई सीमा नहीं')}</td><td>{scheme.source_url ? <a href={scheme.source_url} target="_blank" rel="noopener noreferrer" aria-label={text(scheme.catalog_source === 'official_feed' ? `Announcement source for ${scheme.name}` : `Official application website for ${scheme.name}`, scheme.catalog_source === 'official_feed' ? `${scheme.name} की घोषणा का स्रोत` : `${scheme.name} की आधिकारिक आवेदन वेबसाइट`)}><ExternalLink size={15} /></a> : '—'}</td><td><div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+          return <tr key={scheme.id}><td><strong>{scheme.name}</strong><span style={{ display: 'inline-flex', width: 'fit-content', marginTop: '0.3rem', padding: '0.2rem 0.5rem', borderRadius: 999, background: sourceBadge.tone, color: sourceBadge.text, border: `1px solid ${sourceBadge.border}`, fontSize: '0.68rem', fontWeight: 700 }}>{sourceBadge.label}</span><small>{scheme.documents?.length || 0} {text('required documents', 'ज़रूरी दस्तावेज़')}</small></td><td><span style={{ display: 'inline-block', padding: '0.25rem 0.5rem', borderRadius: 999, background: statusMeta[scheme.status]?.color || '#9ca3af', color: '#fff', fontWeight: 600, fontSize: '0.72rem' }}>{statusMeta[scheme.status]?.label || scheme.status || text('Draft', 'प्रारूप')}</span></td><td>{text(scheme.category, ({ Agriculture: 'कृषि', Education: 'शिक्षा', Healthcare: 'स्वास्थ्य', Housing: 'आवास', Business: 'व्यवसाय', 'Social welfare': 'सामाजिक कल्याण', Other: 'अन्य' })[scheme.category] || scheme.category)}</td><td>{scheme.department}</td><td>{[scheme.max_income != null && `≤ ₹${Number(scheme.max_income).toLocaleString('en-IN')}`, scheme.min_age != null && `${text('age', 'उम्र')} ${scheme.min_age}+`, scheme.max_age != null && `${text('age', 'उम्र')} ≤${scheme.max_age}`, ...(Array.isArray(scheme.states) ? scheme.states : [])].filter(Boolean).join(', ') || text('No limits set', 'कोई सीमा नहीं')}</td><td>{scheme.source_url ? <a href={scheme.source_url} target="_blank" rel="noopener noreferrer" aria-label={text(scheme.catalog_source === 'web_scrape' ? `Discovered source for ${scheme.name}` : `Official application website for ${scheme.name}`, scheme.catalog_source === 'web_scrape' ? `${scheme.name} का खोजा गया स्रोत` : `${scheme.name} की आधिकारिक आवेदन वेबसाइट`)}><ExternalLink size={15} /></a> : '—'}</td><td><div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <button className="button button-outline" type="button" onClick={() => editScheme(scheme)}>{text('Edit', 'संपादित करें')}</button>
                 <button className="button button-outline" type="button" onClick={() => { setReviewingId(reviewingId === scheme.id ? null : scheme.id); setReviewAction(scheme.status === 'published' ? 'deactivate' : 'approve'); setReviewNotes(''); setError('') }}>{reviewingId === scheme.id ? text('Close review', 'समीक्षा बंद करें') : text('Review', 'समीक्षा')}</button>
                 {scheme.status !== 'published' && <button className="button button-primary" type="button" onClick={() => publishScheme(scheme)} disabled={reviewBusy}>{reviewBusy ? text('Publishing…', 'प्रकाशित हो रहा है…') : text('Publish', 'प्रकाशित करें')}</button>}
@@ -1619,7 +1722,7 @@ function App() {
   const [sourceChecks, setSourceChecks] = useState([])
   const [adminProfiles, setAdminProfiles] = useState([])
   const [volunteerApplications, setVolunteerApplications] = useState([])
-  const [discoveryFeeds, setDiscoveryFeeds] = useState([])
+  const [registeredSources, setRegisteredSources] = useState([])
   const [helpRequestRevision, setHelpRequestRevision] = useState(0)
   const [auditLogs, setAuditLogs] = useState([])
   const [query, setQuery] = useState('')
@@ -1682,17 +1785,17 @@ function App() {
           : Promise.resolve({ items: [] }),
       ]
       if (me.role === 'admin') {
-        tasks.push(request('/admin/profiles', {}, authToken), request('/admin/schemes', {}, authToken), request('/admin/audit-logs?limit=20', {}, authToken), request('/admin/volunteer-applications', {}, authToken), request('/admin/schemes/source-checks', {}, authToken), request('/admin/schemes/discovery-feeds', {}, authToken))
+        tasks.push(request('/admin/profiles', {}, authToken), request('/admin/schemes', {}, authToken), request('/admin/audit-logs?limit=20', {}, authToken), request('/admin/volunteer-applications', {}, authToken), request('/admin/schemes/source-checks', {}, authToken), request('/admin/scheme-sources', {}, authToken))
       }
       const results = await Promise.all(tasks)
-      const [catalogue, adminProfilesResult, adminSchemesResult, auditLogsResult, volunteerApplicationsResult, sourceChecksResult, discoveryFeedsResult] = results
+      const [catalogue, adminProfilesResult, adminSchemesResult, auditLogsResult, volunteerApplicationsResult, sourceChecksResult, registeredSourcesResult] = results
       setSchemes(catalogue.items)
       setAdminProfiles(adminProfilesResult?.items || [])
       setAdminSchemes(adminSchemesResult?.items || [])
       setAuditLogs(auditLogsResult?.items || [])
       setVolunteerApplications(volunteerApplicationsResult?.items || [])
       setSourceChecks(sourceChecksResult?.items || [])
-      setDiscoveryFeeds(discoveryFeedsResult?.items || [])
+      setRegisteredSources(registeredSourcesResult?.items || [])
       if (me.role === 'admin') {
         setPage(current => ['admin', 'review', 'volunteers', 'volunteer'].includes(current) ? current : 'admin')
       } else if (!complete) {
@@ -1710,6 +1813,34 @@ function App() {
   }, [token])
 
   useEffect(() => { if (token) refresh(token) }, [token, refresh])
+  useEffect(() => {
+    if (!token || user?.role !== 'admin' || !['admin', 'review'].includes(page)) return
+    let active = true
+    const syncSchemeOperations = async () => {
+      try {
+        const [schemesResult, sourcesResult, checksResult] = await Promise.all([
+          request('/admin/schemes', {}, token),
+          request('/admin/scheme-sources', {}, token),
+          request('/admin/schemes/source-checks', {}, token),
+        ])
+        if (active) {
+          setAdminSchemes(schemesResult.items || [])
+          setRegisteredSources(sourcesResult.items || [])
+          setSourceChecks(checksResult.items || [])
+        }
+      } catch (syncError) {
+        if (active) {
+          console.warn('Automatic scheme dashboard refresh failed:', syncError.message)
+          setError(syncError.message)
+        }
+      }
+    }
+    const intervalId = window.setInterval(syncSchemeOperations, 30000)
+    return () => {
+      active = false
+      window.clearInterval(intervalId)
+    }
+  }, [token, user?.role, page])
   useEffect(() => {
     if (user?.volunteer_status === 'approved' && page === 'volunteer-help') {
       setPage('volunteer')
@@ -1778,8 +1909,8 @@ function App() {
   const profileIsComplete = value => [value.age, value.annual_income, value.state].every(item => item !== null && item !== '')
   const profileComplete = profileIsComplete(profile)
   const isAdmin = user?.role === 'admin'
-  const potentialMatches = schemes
-    .filter(scheme => scheme.potential_match)
+  const profileMatches = schemes
+    .filter(scheme => scheme.eligible)
     .sort((left, right) => (right.eligibility_matches?.length || 0) - (left.eligibility_matches?.length || 0))
   const pendingReviewCount = isAdmin ? adminSchemes.filter(scheme => ['draft', 'rejected', 'inactive'].includes(scheme.status)).length : 0
   const isVolunteer = user?.volunteer_status === 'approved'
@@ -1866,26 +1997,26 @@ function App() {
           {notice && <div className="alert alert-success" role="status"><CheckCircle2 size={17} /><span>{tr(notice, language)}</span><button onClick={() => setNotice('')} aria-label={tr('Dismiss notification', language)}><X size={16} /></button></div>}
           {loading ? <div className="loading-state"><span className="spinner" /> {tr('Loading your Pahunch…', language)}</div> : <>
             {!profileComplete && page === 'profile' && <div className="profile-required-note"><ShieldCheck size={17} /> {tr('Complete your eligibility profile to view matched schemes and their official websites.', language)}</div>}
-            {page === 'overview' && <Overview schemes={potentialMatches} potentialMatchCount={potentialMatches.length} onPage={setPage} onOpen={setActiveScheme} profile={profile} language={language} />}
-            {page === 'schemes' && <section className="directory-section"><div className="directory-toolbar"><label className="search-box"><Search size={18} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder={tr('Search schemes, benefits, departments…', language)} aria-label={tr('Search schemes', language)} />{query && <button onClick={() => setQuery('')} aria-label={tr('Clear search', language)}><X size={15} /></button>}</label><label className="sort-select"><ArrowDownUp size={16} /><select value={sort} onChange={event => setSort(event.target.value)} aria-label={tr('Sort schemes', language)}><option value="featured">{tr('Featured', language)}</option><option value="name">{tr('Name A–Z', language)}</option><option value="deadline">{tr('Closing soon', language)}</option></select><ChevronDown size={14} /></label></div><div className="category-tabs" aria-label={tr('Filter by category', language)}>{categories.map(item => <button key={item} className={category === item ? 'category-tab active' : 'category-tab'} onClick={() => setCategory(item)}>{item === 'All schemes' ? tr(item, language) : categoryLabel(item, language)}</button>)}</div><div className="results-meta"><span><strong>{visibleSchemes.length}</strong> {tr('schemes to explore', language)}</span><span><CheckCircle2 size={14} /> {tr('Eligibility matched to your profile', language)}</span></div>{visibleSchemes.length ? <div className="scheme-grid">{visibleSchemes.map(scheme => <SchemeCard key={scheme.id} scheme={scheme} onOpen={setActiveScheme} language={language} profile={profile} />)}</div> : <div className="empty-state"><Search size={28} /><h3>{tr('No schemes found', language)}</h3><p>{tr('Try a different keyword or category.', language)}</p><button className="text-button" onClick={() => { setQuery(''); setCategory('All schemes') }}>{tr('Clear filters', language)} <ArrowRight size={15} /></button></div>}</section>}
+            {page === 'overview' && <Overview schemes={profileMatches} onPage={setPage} onOpen={setActiveScheme} language={language} />}
+            {page === 'schemes' && <section className="directory-section"><div className="directory-toolbar"><label className="search-box"><Search size={18} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder={tr('Search schemes, benefits, departments…', language)} aria-label={tr('Search schemes', language)} />{query && <button onClick={() => setQuery('')} aria-label={tr('Clear search', language)}><X size={15} /></button>}</label><label className="sort-select"><ArrowDownUp size={16} /><select value={sort} onChange={event => setSort(event.target.value)} aria-label={tr('Sort schemes', language)}><option value="featured">{tr('Featured', language)}</option><option value="name">{tr('Name A–Z', language)}</option><option value="deadline">{tr('Closing soon', language)}</option></select><ChevronDown size={14} /></label></div><div className="category-tabs" aria-label={tr('Filter by category', language)}>{categories.map(item => <button key={item} className={category === item ? 'category-tab active' : 'category-tab'} onClick={() => setCategory(item)}>{item === 'All schemes' ? tr(item, language) : categoryLabel(item, language)}</button>)}</div><div className="results-meta"><span><strong>{visibleSchemes.length}</strong> {tr('schemes to explore', language)}</span><span className="regional-results-note">{tr('Available in', language)} <strong>{profile.state}</strong> {tr('and across India', language)}</span><span>{tr('Confirm requirements with the official department.', language)}</span></div>{visibleSchemes.length ? <div className="scheme-grid">{visibleSchemes.map(scheme => <SchemeCard key={scheme.id} scheme={scheme} onOpen={setActiveScheme} language={language} />)}</div> : <div className="empty-state"><Search size={28} /><h3>{tr('No schemes found', language)}</h3><p>{tr('Try a different keyword or category.', language)}</p><button className="text-button" onClick={() => { setQuery(''); setCategory('All schemes') }}>{tr('Clear filters', language)} <ArrowRight size={15} /></button></div>}</section>}
             {page === 'profile' && <><Profile profile={profile} onSave={saveProfile} busy={busy} language={language} />{!isVolunteer && <CitizenHelpRequestForm schemes={schemes} token={token} onSubmitted={() => setHelpRequestRevision(revision => revision + 1)} language={language} />}<CitizenHelpRequestsPanel token={token} revision={helpRequestRevision} currentUserId={user?.id} language={language} /></>}
             {page === 'volunteer-help' && !isAdmin && !isVolunteer && <><CitizenHelpRequestForm schemes={schemes} token={token} onSubmitted={() => setHelpRequestRevision(revision => revision + 1)} language={language} /><CitizenHelpRequestsPanel token={token} revision={helpRequestRevision} currentUserId={user?.id} language={language} /></>}
             {page === 'volunteer-apply' && !isAdmin && <VolunteerApplicationPanel status={user?.volunteer_status} token={token} onStatusChange={volunteer_status => { setUser(current => current ? { ...current, volunteer_status } : current); if (volunteer_status === 'approved') setPage('volunteer') }} language={language} />}
-            {page === 'volunteer' && isVolunteer && <VolunteerRequestsPanel token={token} currentUserId={user?.id} language={language} />}
+            {page === 'volunteer' && isVolunteer && <VolunteerRequestsPanel token={token} currentUserId={user?.id} volunteerName={user?.full_name} language={language} />}
             {page === 'volunteers' && isAdmin && <VolunteerApplicationsPanel token={token} applications={volunteerApplications} onReviewed={() => { setNotice('Volunteer access updated.'); refresh() }} onRefresh={() => refresh()} language={language} />}
             {page === 'review' && user?.role === 'admin' && <ReviewQueuePanel token={token} schemes={adminSchemes} auditLogs={auditLogs} onReviewed={() => { setNotice(language === 'hi' ? 'समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
-            {page === 'admin' && user?.role === 'admin' && <AdminConsole token={token} schemes={adminSchemes} profiles={adminProfiles} auditLogs={auditLogs} sourceChecks={sourceChecks} discoveryFeeds={discoveryFeeds} onFeedsChanged={setDiscoveryFeeds} onDiscoveryScanned={result => { setNotice(language === 'hi' ? `${result.feeds_checked} फ़ीड जाँची गईं; ${result.imported} नई योजनाएँ प्रारूप में जोड़ी गईं; ${result.errors} त्रुटियाँ।` : `Scanned ${result.feeds_checked} feeds: ${result.imported} new draft candidates, ${result.errors} errors.`); refresh() }} onCreated={isEditing => { setNotice(language === 'hi' ? (isEditing ? 'योजना बदल दी गई है और समीक्षा के लिए भेजी गई है।' : 'योजना जोड़ दी गई।') : (isEditing ? 'Scheme updated and sent for review.' : 'Scheme added to the catalogue.')); refresh() }} onImported={({ imported, skipped }) => { setNotice(language === 'hi' ? (imported ? `${imported} योजनाएँ समीक्षा के लिए आयात हुईं; ${skipped} पहले से मौजूद थीं।` : 'कोई नई योजना नहीं मिली; मौजूदा रिकॉर्ड नहीं बदले।') : (imported ? `${imported} schemes imported as drafts for review; ${skipped} existing records were left unchanged.` : 'No new schemes found; existing records were left unchanged.')); refresh() }} onSourceChecked={result => { setSourceChecks(result.items); setNotice(language === 'hi' ? `${result.checked} स्रोत जाँचे गए; ${result.changed} बदले और ${result.errors} में त्रुटि मिली।` : `Checked ${result.checked} sources: ${result.changed} changed, ${result.errors} errors.`) }} onDeleted={(message, schemeId) => { setAdminSchemes(current => current.filter(scheme => scheme.id !== schemeId)); setNotice(message || (language === 'hi' ? 'योजना हटा दी गई।' : 'Scheme removed.')); refresh() }} onReviewed={() => { setNotice(language === 'hi' ? 'योजना की समीक्षा अपडेट हो गई।' : 'Scheme review updated.'); refresh() }} language={language} />}
+            {page === 'admin' && user?.role === 'admin' && <AdminConsole token={token} schemes={adminSchemes} profiles={adminProfiles} auditLogs={auditLogs} sourceChecks={sourceChecks} registeredSources={registeredSources} onSourcesChanged={setRegisteredSources} onCreated={isEditing => { setNotice(language === 'hi' ? (isEditing ? 'योजना बदल दी गई है और समीक्षा के लिए भेजी गई है।' : 'योजना जोड़ दी गई।') : (isEditing ? 'Scheme updated and sent for review.' : 'Scheme added to the catalogue.')); refresh() }} onImported={({ imported, skipped }) => { setNotice(language === 'hi' ? (imported ? `${imported} योजनाएँ समीक्षा के लिए आयात हुईं; ${skipped} पहले से मौजूद थीं।` : 'कोई नई योजना नहीं मिली; मौजूदा रिकॉर्ड नहीं बदले।') : (imported ? `${imported} schemes imported as drafts for review; ${skipped} existing records were left unchanged.` : 'No new schemes found; existing records were left unchanged.')); refresh() }} onSourceChecked={result => { setSourceChecks(result.items); setNotice(language === 'hi' ? `${result.checked} स्रोत जाँचे गए; ${result.changed} बदले और ${result.errors} में त्रुटि मिली।` : `Checked ${result.checked} sources: ${result.changed} changed, ${result.errors} errors.`); refresh() }} onDeleted={(message, schemeId) => { setAdminSchemes(current => current.filter(scheme => scheme.id !== schemeId)); setNotice(message || (language === 'hi' ? 'योजना हटा दी गई।' : 'Scheme removed.')); refresh() }} onReviewed={() => { setNotice(language === 'hi' ? 'योजना की समीक्षा अपडेट हो गई।' : 'Scheme review updated.'); refresh() }} language={language} />}
           </>}
           <footer className="page-footer"><span>© 2026 Pahunch <span>·</span> {tr('Made to make support easier to reach.', language)}</span>{!isAdmin && <button onClick={() => setAssistantOpen(true)}><CircleHelp size={14} /> {tr('Help & guidance', language)}</button>}<button className="footer-signout" onClick={signOut}><LogOut size={14} /> {tr('Sign out', language)}</button></footer>
         </div>
       </main>
       {assistantOpen && !isAdmin && <Assistant token={token} schemes={schemes} canRequestVolunteer={!isVolunteer} onProfileChange={applyAssistantProfileUpdate} onSubmitted={() => setHelpRequestRevision(revision => revision + 1)} onClose={() => setAssistantOpen(false)} language={language} />}
-      <SchemeModal key={activeScheme?.id || 'no-scheme'} scheme={activeScheme} onClose={() => setActiveScheme(null)} language={language} profile={profile} token={token} isVolunteer={isVolunteer} />
+      <SchemeModal key={activeScheme?.id || 'no-scheme'} scheme={activeScheme} onClose={() => setActiveScheme(null)} language={language} token={token} isVolunteer={isVolunteer} />
     </div>
   )
 }
 
-function Overview({ schemes, potentialMatchCount, onPage, onOpen, profile, language = 'en' }) {
+function Overview({ schemes, onPage, onOpen, language = 'en' }) {
   return (
     <div className="overview-content">
       <section className="welcome-banner">
@@ -1893,28 +2024,28 @@ function Overview({ schemes, potentialMatchCount, onPage, onOpen, profile, langu
         <div className="banner-art" aria-hidden="true"><div className="art-sun" /><div className="art-circle art-circle-one" /><div className="art-circle art-circle-two" /><div className="art-leaf leaf-one" /><div className="art-leaf leaf-two" /><div className="art-card"><HeartHandshake size={27} /><span>{tr('A little support', language)}<br />{tr('goes a long way.', language)}</span></div><div className="art-stem" /></div>
         <div className="banner-index">01 <span>/</span> 03</div>
       </section>
-      <section className="stats-row" aria-label={tr('Your potential scheme matches', language)}>
+      <section className="stats-row" aria-label={tr('Schemes matching recorded criteria', language)}>
         <button className="stat-card stat-highlight" onClick={() => onPage('schemes')}>
           <span className="stat-icon"><BadgeCheck size={18} /></span>
-          <span className="stat-label">{tr('POTENTIAL MATCHES', language)}</span>
-          <strong>{potentialMatchCount}<small> {tr('schemes', language)}</small></strong>
-          <span className="stat-foot">{tr('View schemes based on your profile', language)} <ArrowRight size={14} /></span>
+          <span className="stat-label">{tr('PROFILE MATCHES', language)}</span>
+          <strong>{schemes.length}<small> {tr('schemes', language)}</small></strong>
+          <span className="stat-foot">{tr('View schemes matching recorded criteria', language)} <ArrowRight size={14} /></span>
         </button>
       </section>
       <section className="featured-section">
         <div className="section-heading">
-          <div><span className="eyebrow">{tr('BASED ON YOUR PROFILE', language)}</span><h2>{tr('Potential matches', language)}</h2><p>{tr('These schemes match at least one profile criterion and have no known conflicting criterion.', language)}</p></div>
+          <div><span className="eyebrow">{tr('BASED ON YOUR PROFILE', language)}</span><h2>{tr('Profile matches', language)}</h2><p>{tr('Your profile meets the criteria recorded for these schemes. Confirm current rules with the official department.', language)}</p></div>
           <button className="view-all-button" onClick={() => onPage('schemes')}>{tr('View all schemes', language)} <ArrowRight size={15} /></button>
         </div>
         {schemes.length ? (
           <div className="scheme-grid">
-            {schemes.slice(0, 3).map(scheme => <SchemeCard key={scheme.id} scheme={scheme} onOpen={onOpen} compact language={language} profile={profile} />)}
+            {schemes.slice(0, 3).map(scheme => <SchemeCard key={scheme.id} scheme={scheme} onOpen={onOpen} compact language={language} />)}
           </div>
         ) : (
           <div className="empty-state">
             <CircleHelp size={28} />
-            <h3>{tr('No potential matches yet', language)}</h3>
-            <p>{tr('No published scheme currently matches the structured details in your profile. Some schemes still need verified eligibility criteria; you can browse the full directory.', language)}</p>
+            <h3>{tr('No profile matches yet', language)}</h3>
+            <p>{tr('No published scheme currently matches all the criteria recorded in your profile. Browse the directory and confirm requirements with the official department.', language)}</p>
             <button className="text-button" onClick={() => onPage('schemes')}>{tr('View all schemes', language)} <ArrowRight size={15} /></button>
           </div>
         )}

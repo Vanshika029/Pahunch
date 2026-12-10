@@ -23,8 +23,8 @@ from urllib.parse import urlsplit
 import psycopg
 from psycopg.rows import dict_row
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, ValidationError, field_validator
 from backend import sarvam
@@ -33,24 +33,79 @@ from backend import sarvam
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR.parent / ".env")
 DB_PATH = Path(os.getenv("PAHUNCH_DB", BASE_DIR / "data" / "pahunch.db"))
+FRONTEND_DIST = Path(
+    os.getenv("PAHUNCH_FRONTEND_DIST", BASE_DIR.parent / "dist")
+).resolve()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 JWT_SECRET = os.getenv("PAHUNCH_JWT_SECRET", "development-only-change-me")
 SARVAM_API_KEY = os.getenv("PAHUNCH_SARVAM_API_KEY", "").strip()
 TOKEN_TTL_HOURS = 12
 SCHEME_CACHE_TTL = 30
 SCHEME_SOURCE_CHECK_INTERVAL_HOURS = int(os.getenv("PAHUNCH_SCHEME_CHECK_INTERVAL_HOURS", "168"))
-SCHEME_FEED_CHECK_INTERVAL_HOURS = int(os.getenv("PAHUNCH_SCHEME_FEED_CHECK_INTERVAL_HOURS", "24"))
 SCHEME_EXPIRY_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
-SCHEME_DISCOVERY_MAX_FEEDS = 10
-DEFAULT_PIB_FEED_ID = "pib-press-releases-hi"
-DEFAULT_PIB_FEED_URL = "https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=2&Regid=3&reg=48"
+SCHEME_SOURCE_DEFAULT_INTERVAL_HOURS = 168
+SCHEME_REGIONS = (
+    ("IN-AP", "Andhra Pradesh", "state"),
+    ("IN-AR", "Arunachal Pradesh", "state"),
+    ("IN-AS", "Assam", "state"),
+    ("IN-BR", "Bihar", "state"),
+    ("IN-CT", "Chhattisgarh", "state"),
+    ("IN-GA", "Goa", "state"),
+    ("IN-GJ", "Gujarat", "state"),
+    ("IN-HR", "Haryana", "state"),
+    ("IN-HP", "Himachal Pradesh", "state"),
+    ("IN-JH", "Jharkhand", "state"),
+    ("IN-KA", "Karnataka", "state"),
+    ("IN-KL", "Kerala", "state"),
+    ("IN-MP", "Madhya Pradesh", "state"),
+    ("IN-MH", "Maharashtra", "state"),
+    ("IN-MN", "Manipur", "state"),
+    ("IN-ML", "Meghalaya", "state"),
+    ("IN-MZ", "Mizoram", "state"),
+    ("IN-NL", "Nagaland", "state"),
+    ("IN-OR", "Odisha", "state"),
+    ("IN-PB", "Punjab", "state"),
+    ("IN-RJ", "Rajasthan", "state"),
+    ("IN-SK", "Sikkim", "state"),
+    ("IN-TN", "Tamil Nadu", "state"),
+    ("IN-TG", "Telangana", "state"),
+    ("IN-TR", "Tripura", "state"),
+    ("IN-UP", "Uttar Pradesh", "state"),
+    ("IN-UT", "Uttarakhand", "state"),
+    ("IN-WB", "West Bengal", "state"),
+    ("IN-AN", "Andaman and Nicobar Islands", "ut"),
+    ("IN-CH", "Chandigarh", "ut"),
+    ("IN-DN", "Dadra and Nagar Haveli and Daman and Diu", "ut"),
+    ("IN-DL", "Delhi", "ut"),
+    ("IN-JK", "Jammu and Kashmir", "ut"),
+    ("IN-LA", "Ladakh", "ut"),
+    ("IN-LD", "Lakshadweep", "ut"),
+    ("IN-PY", "Puducherry", "ut"),
+)
+INITIAL_SCHEME_SOURCES = (
+    ("india-schemes", "India.gov.in Schemes", "https://www.india.gov.in/my-government/schemes", "central", "IN", "", "General"),
+    ("data-gov-in", "Open Government Data Platform India", "https://www.data.gov.in/", "central", "IN", "", "Open data"),
+    ("pm-kisan", "PM-KISAN", "https://pmkisan.gov.in/", "central", "IN", "", "Agriculture"),
+    ("pm-jay", "Ayushman Bharat PM-JAY", "https://pmjay.gov.in/", "central", "IN", "", "Healthcare"),
+    ("pm-mudra", "PM MUDRA Yojana", "https://www.mudra.org.in/", "central", "IN", "", "Business"),
+    ("pm-ujjwala", "Pradhan Mantri Ujjwala Yojana", "https://pmuy.gov.in/", "central", "IN", "", "Social welfare"),
+    ("pm-vishwakarma", "PM Vishwakarma", "https://pmvishwakarma.gov.in/", "central", "IN", "", "Livelihoods"),
+    ("pm-surya", "PM Surya Ghar", "https://pmsuryaghar.gov.in/", "central", "IN", "", "Energy"),
+    ("national-scholarship", "National Scholarship Portal", "https://scholarships.gov.in/", "central", "IN", "", "Education"),
+    ("pmay-urban", "PM Awas Yojana Urban", "https://pmay-urban.gov.in/", "central", "IN", "", "Housing"),
+    ("punjab-portal", "Punjab Government Portal", "https://punjab.gov.in/", "state", "IN-PB", "Punjab", "General"),
+    ("punjab-social-welfare", "Punjab Social Security and Women & Child Development", "https://sswcd.punjab.gov.in/en", "state", "IN-PB", "Punjab", "Social welfare"),
+    ("punjab-agriculture", "Punjab Agriculture Department", "https://agri.punjab.gov.in/", "state", "IN-PB", "Punjab", "Agriculture"),
+    ("barnala-schemes", "Barnala District Scheme Listing", "https://barnala.gov.in/list-of-punjab-govt-schemes/", "district", "IN-PB", "Barnala", "District administration"),
+    ("igod-punjab", "IGOD Punjab Organizations", "https://igod.gov.in/sg/PB/SPMA/organizations", "state", "IN-PB", "Punjab", "Government directory"),
+)
 INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
 _scheme_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _request_counts: dict[str, tuple[int, float]] = {}
 _scheme_monitor_stop = threading.Event()
 _scheme_monitor_thread: threading.Thread | None = None
-_scheme_feed_stop = threading.Event()
-_scheme_feed_thread: threading.Thread | None = None
+_scheme_registry_stop = threading.Event()
+_scheme_registry_thread: threading.Thread | None = None
 _scheme_expiry_stop = threading.Event()
 _scheme_expiry_thread: threading.Thread | None = None
 _logger = logging.getLogger(__name__)
@@ -62,6 +117,32 @@ app = FastAPI(
     openapi_url="/api/v1/openapi.json",
     docs_url="/api/v1/docs",
 )
+
+
+class HelpChatConnections:
+    def __init__(self) -> None:
+        self._connections: dict[int, set[WebSocket]] = {}
+
+    def connect(self, request_id: int, websocket: WebSocket) -> None:
+        self._connections.setdefault(request_id, set()).add(websocket)
+
+    def disconnect(self, request_id: int, websocket: WebSocket) -> None:
+        connections = self._connections.get(request_id)
+        if connections:
+            connections.discard(websocket)
+            if not connections:
+                self._connections.pop(request_id, None)
+
+    async def broadcast(self, request_id: int, message: dict[str, Any]) -> None:
+        connections = tuple(self._connections.get(request_id, ()))
+        for websocket in connections:
+            try:
+                await websocket.send_json(message)
+            except (RuntimeError, WebSocketDisconnect):
+                self.disconnect(request_id, websocket)
+
+
+help_chat_connections = HelpChatConnections()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -292,28 +373,96 @@ def seed_national_schemes(db: DatabaseConnection) -> None:
     )
 
 
-def seed_default_discovery_feed(db: DatabaseConnection) -> None:
-    seed_key = "default_pib_feed_seeded"
-    if db.execute("SELECT value FROM app_settings WHERE key = ?", (seed_key,)).fetchone():
-        return
-    feed_count = db.execute(
-        "SELECT COUNT(*) AS count FROM scheme_discovery_feeds"
-    ).fetchone()["count"]
-    if feed_count < SCHEME_DISCOVERY_MAX_FEEDS:
+def ensure_columns(
+    db: DatabaseConnection,
+    table: str,
+    columns: dict[str, str],
+) -> set[str]:
+    if db.postgres:
+        for name, declaration in columns.items():
+            db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {declaration}")
+        return set(columns)
+    existing = {
+        column["name"]
+        for column in db.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    for name, declaration in columns.items():
+        if name not in existing:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+    return existing
+
+
+def seed_scheme_regions(db: DatabaseConnection) -> None:
+    db.executemany(
+        """INSERT INTO scheme_regions(code, name, region_type)
+        VALUES (?, ?, ?) ON CONFLICT(code) DO NOTHING""",
+        list(SCHEME_REGIONS),
+    )
+
+
+def seed_initial_scheme_sources(db: DatabaseConnection) -> None:
+    from backend.scheme_source_monitor import source_id_for_url
+
+    sources = []
+    for source_id, name, url, level, region_code, state, department in INITIAL_SCHEME_SOURCES:
+        sources.append({
+            "id": source_id,
+            "name": name,
+            "source_url": url,
+            "government_level": level,
+            "region_code": region_code,
+            "state": state,
+            "district": "",
+            "department": department,
+            "source_type": "webpage",
+            "monitoring_interval_hours": 168,
+        })
+    for source in sources:
         db.execute(
-            """INSERT INTO scheme_discovery_feeds(id, name, feed_url)
-            VALUES (?, ?, ?) ON CONFLICT DO NOTHING""",
+            """INSERT INTO scheme_sources
+            (id, name, source_url, government_level, region_code, state, district,
+             department, source_type, monitoring_interval_hours, active, reliability_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unverified')
+            ON CONFLICT(source_url) DO NOTHING""",
+            tuple(source[key] for key in (
+                "id", "name", "source_url", "government_level", "region_code",
+                "state", "district", "department", "source_type",
+                "monitoring_interval_hours",
+            )),
+        )
+    for record in db.execute(
+        """SELECT id, name, source_url, states, status, department FROM schemes
+        WHERE source_url IS NOT NULL AND source_url <> ''"""
+    ).fetchall():
+        source_url = record["source_url"]
+        state = ""
+        region = "IN"
+        government_level = "central"
+        try:
+            regions = json.loads(record["states"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            regions = []
+        if regions:
+            state = str(regions[0])
+            region = next(
+                (code for code, name, _ in SCHEME_REGIONS if name.casefold() == state.casefold()),
+                "",
+            )
+            government_level = "ut" if region in {code for code, _, kind in SCHEME_REGIONS if kind == "ut"} else "state"
+        source_id = source_id_for_url(source_url)
+        source_type = "pdf" if source_url.casefold().endswith(".pdf") else "webpage"
+        db.execute(
+            """INSERT INTO scheme_sources
+            (id, name, source_url, government_level, region_code, state, department,
+             source_type, monitoring_interval_hours, active, reliability_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unverified')
+            ON CONFLICT(source_url) DO NOTHING""",
             (
-                DEFAULT_PIB_FEED_ID,
-                "PIB General Press Releases (Hindi)",
-                DEFAULT_PIB_FEED_URL,
+                source_id, f"Scheme source: {record['name']}", source_url, government_level,
+                region, state, record["department"], source_type,
+                SCHEME_SOURCE_DEFAULT_INTERVAL_HOURS,
             ),
         )
-    db.execute(
-        """INSERT INTO app_settings(key, value) VALUES (?, ?)
-        ON CONFLICT DO NOTHING""",
-        (seed_key, "1"),
-    )
 
 
 def initialize_database() -> None:
@@ -341,6 +490,7 @@ def initialize_database() -> None:
                 age INTEGER CHECK(age BETWEEN 0 AND 120),
                 annual_income INTEGER CHECK(annual_income >= 0),
                 state TEXT NOT NULL DEFAULT '',
+                district TEXT NOT NULL DEFAULT '',
                 category TEXT NOT NULL DEFAULT '',
                 gender TEXT NOT NULL DEFAULT '',
                 updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -352,6 +502,7 @@ def initialize_database() -> None:
                 category TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 benefit TEXT NOT NULL,
+                min_income INTEGER,
                 max_income INTEGER,
                 min_age INTEGER,
                 max_age INTEGER,
@@ -365,6 +516,22 @@ def initialize_database() -> None:
                 last_verified_at TEXT NOT NULL DEFAULT '',
                 application_status TEXT NOT NULL DEFAULT 'not_stated' CHECK(application_status IN ('open','seasonal','closed','not_stated')),
                 window_notes TEXT NOT NULL DEFAULT '',
+                government_level TEXT NOT NULL DEFAULT 'central',
+                applicability_scope TEXT NOT NULL DEFAULT 'national',
+                region_code TEXT NOT NULL DEFAULT '',
+                districts TEXT NOT NULL DEFAULT '[]',
+                objectives TEXT NOT NULL DEFAULT '',
+                eligibility_criteria TEXT NOT NULL DEFAULT '',
+                beneficiary_categories TEXT NOT NULL DEFAULT '[]',
+                occupation_restrictions TEXT NOT NULL DEFAULT '[]',
+                application_procedure TEXT NOT NULL DEFAULT '',
+                application_start_date TEXT,
+                application_deadline TEXT,
+                scheme_valid_from TEXT,
+                scheme_valid_until TEXT,
+                source_publication_date TEXT,
+                last_updated_at TEXT,
+                lifecycle_status TEXT NOT NULL DEFAULT 'pending_approval',
                 is_sample_data INTEGER NOT NULL DEFAULT 1,
                 eligibility_notes TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','published','rejected','inactive')),
@@ -397,9 +564,120 @@ def initialize_database() -> None:
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 feed_url TEXT NOT NULL UNIQUE,
+                state TEXT NOT NULL DEFAULT '',
                 last_checked_at TEXT,
                 last_error TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS scheme_regions (
+                code TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                region_type TEXT NOT NULL CHECK(region_type IN ('state','ut')),
+                parent_code TEXT NOT NULL DEFAULT 'IN',
+                active INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS scheme_sources (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source_url TEXT NOT NULL UNIQUE,
+                government_level TEXT NOT NULL DEFAULT 'central',
+                region_code TEXT NOT NULL DEFAULT 'IN',
+                state TEXT NOT NULL DEFAULT '',
+                district TEXT NOT NULL DEFAULT '',
+                department TEXT NOT NULL DEFAULT '',
+                source_type TEXT NOT NULL DEFAULT 'webpage',
+                monitoring_interval_hours INTEGER NOT NULL DEFAULT 168,
+                active INTEGER NOT NULL DEFAULT 1,
+                reliability_status TEXT NOT NULL DEFAULT 'unverified',
+                last_checked_at TEXT,
+                last_successful_scan TEXT,
+                last_discovered_update TEXT,
+                last_error TEXT NOT NULL DEFAULT '',
+                etag TEXT NOT NULL DEFAULT '',
+                last_modified TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                retry_after TEXT,
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS source_scan_logs (
+                id {integer_primary_key},
+                source_id TEXT REFERENCES scheme_sources(id) ON DELETE SET NULL,
+                source_url TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                status TEXT NOT NULL,
+                http_status INTEGER,
+                documents_found INTEGER NOT NULL DEFAULT 0,
+                candidates_found INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',
+                details TEXT NOT NULL DEFAULT '{{}}'
+            );
+            CREATE TABLE IF NOT EXISTS scheme_discovery_candidates (
+                id TEXT PRIMARY KEY,
+                candidate_type TEXT NOT NULL DEFAULT 'new_scheme',
+                scheme_id TEXT REFERENCES schemes(id) ON DELETE SET NULL,
+                source_id TEXT REFERENCES scheme_sources(id) ON DELETE SET NULL,
+                source_url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                extracted_data TEXT NOT NULL DEFAULT '{{}}',
+                previous_data TEXT NOT NULL DEFAULT '{{}}',
+                changed_fields TEXT NOT NULL DEFAULT '[]',
+                evidence TEXT NOT NULL DEFAULT '{{}}',
+                confidence REAL,
+                duplicate_of TEXT REFERENCES schemes(id) ON DELETE SET NULL,
+                first_discovered_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                reviewed_by {'BIGINT' if DATABASE_URL else 'INTEGER'} REFERENCES users(id) ON DELETE SET NULL,
+                reviewed_at TEXT,
+                review_notes TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS scheme_versions (
+                id {integer_primary_key},
+                scheme_id TEXT NOT NULL REFERENCES schemes(id) ON DELETE RESTRICT,
+                version_number INTEGER NOT NULL,
+                scheme_data TEXT NOT NULL,
+                source_id TEXT REFERENCES scheme_sources(id) ON DELETE SET NULL,
+                source_url TEXT NOT NULL DEFAULT '',
+                approved_by {'BIGINT' if DATABASE_URL else 'INTEGER'} REFERENCES users(id) ON DELETE SET NULL,
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(scheme_id, version_number)
+            );
+            CREATE TABLE IF NOT EXISTS scheme_change_logs (
+                id {integer_primary_key},
+                candidate_id TEXT NOT NULL REFERENCES scheme_discovery_candidates(id) ON DELETE RESTRICT,
+                scheme_id TEXT NOT NULL REFERENCES schemes(id) ON DELETE RESTRICT,
+                old_values TEXT NOT NULL,
+                new_values TEXT NOT NULL,
+                changed_fields TEXT NOT NULL,
+                evidence TEXT NOT NULL,
+                decision TEXT NOT NULL DEFAULT 'pending',
+                decided_by {'BIGINT' if DATABASE_URL else 'INTEGER'} REFERENCES users(id) ON DELETE SET NULL,
+                decided_at TEXT,
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS scheme_approval_history (
+                id {integer_primary_key},
+                candidate_id TEXT REFERENCES scheme_discovery_candidates(id) ON DELETE RESTRICT,
+                scheme_id TEXT REFERENCES schemes(id) ON DELETE RESTRICT,
+                actor_user_id {'BIGINT' if DATABASE_URL else 'INTEGER'} REFERENCES users(id) ON DELETE SET NULL,
+                action TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                before_data TEXT NOT NULL DEFAULT '{{}}',
+                after_data TEXT NOT NULL DEFAULT '{{}}',
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS scheme_job_locks (
+                job_name TEXT PRIMARY KEY,
+                lock_owner TEXT,
+                lock_expires_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
@@ -417,10 +695,15 @@ def initialize_database() -> None:
                 id {integer_primary_key},
                 citizen_user_id {'BIGINT' if DATABASE_URL else 'INTEGER'} NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
                 scheme_id TEXT NOT NULL REFERENCES schemes(id) ON DELETE RESTRICT,
+                help_topic TEXT NOT NULL DEFAULT 'other' CHECK(help_topic IN ('scheme_information','documents','portal_navigation','other')),
+                preferred_language TEXT NOT NULL DEFAULT 'en' CHECK(preferred_language IN ('en','hi','pa')),
                 message TEXT NOT NULL DEFAULT '',
                 contact_consent INTEGER NOT NULL DEFAULT 0 CHECK(contact_consent IN (0, 1)),
                 status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','claimed','completed','cancelled')),
                 claimed_by {'BIGINT' if DATABASE_URL else 'INTEGER'} REFERENCES users(id) ON DELETE SET NULL,
+                feedback_rating INTEGER CHECK(feedback_rating IS NULL OR feedback_rating BETWEEN 1 AND 5),
+                feedback_comment TEXT NOT NULL DEFAULT '',
+                feedback_at TIMESTAMP WITHOUT TIME ZONE,
                 created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
@@ -434,11 +717,21 @@ def initialize_database() -> None:
             CREATE INDEX IF NOT EXISTS idx_schemes_category ON schemes(category);
             CREATE INDEX IF NOT EXISTS idx_help_requests_status ON help_requests(status, claimed_by);
             CREATE INDEX IF NOT EXISTS idx_help_messages_request ON help_messages(help_request_id, id);
+            CREATE INDEX IF NOT EXISTS idx_scheme_sources_active ON scheme_sources(active, last_checked_at);
+            CREATE INDEX IF NOT EXISTS idx_source_scan_logs_source ON source_scan_logs(source_id, started_at);
+            CREATE INDEX IF NOT EXISTS idx_discovery_candidates_status ON scheme_discovery_candidates(status, candidate_type, created_at);
+            CREATE INDEX IF NOT EXISTS idx_scheme_change_logs_scheme ON scheme_change_logs(scheme_id, decision);
+            CREATE INDEX IF NOT EXISTS idx_scheme_versions_scheme ON scheme_versions(scheme_id, version_number);
         """
         for statement in schema.split(";"):
             if statement.strip():
                 db.execute(statement)
         if DATABASE_URL:
+            db.execute("ALTER TABLE help_requests ADD COLUMN IF NOT EXISTS help_topic TEXT NOT NULL DEFAULT 'other'")
+            db.execute("ALTER TABLE help_requests ADD COLUMN IF NOT EXISTS preferred_language TEXT NOT NULL DEFAULT 'en'")
+            db.execute("ALTER TABLE help_requests ADD COLUMN IF NOT EXISTS feedback_rating INTEGER")
+            db.execute("ALTER TABLE help_requests ADD COLUMN IF NOT EXISTS feedback_comment TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE help_requests ADD COLUMN IF NOT EXISTS feedback_at TIMESTAMP WITHOUT TIME ZONE")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT ''")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS last_verified_at TEXT NOT NULL DEFAULT ''")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS application_status TEXT NOT NULL DEFAULT 'not_stated'")
@@ -452,7 +745,22 @@ def initialize_database() -> None:
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS approved_at TIMESTAMP WITHOUT TIME ZONE")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP")
             db.execute("ALTER TABLE schemes ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP")
+            db.execute("ALTER TABLE scheme_discovery_feeds ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT ''")
         else:
+            help_request_columns = {
+                column["name"]
+                for column in db.execute("PRAGMA table_info(help_requests)").fetchall()
+            }
+            if "help_topic" not in help_request_columns:
+                db.execute("ALTER TABLE help_requests ADD COLUMN help_topic TEXT NOT NULL DEFAULT 'other'")
+            if "preferred_language" not in help_request_columns:
+                db.execute("ALTER TABLE help_requests ADD COLUMN preferred_language TEXT NOT NULL DEFAULT 'en'")
+            if "feedback_rating" not in help_request_columns:
+                db.execute("ALTER TABLE help_requests ADD COLUMN feedback_rating INTEGER")
+            if "feedback_comment" not in help_request_columns:
+                db.execute("ALTER TABLE help_requests ADD COLUMN feedback_comment TEXT NOT NULL DEFAULT ''")
+            if "feedback_at" not in help_request_columns:
+                db.execute("ALTER TABLE help_requests ADD COLUMN feedback_at TIMESTAMP")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(schemes)").fetchall()}
             if "source_url" not in columns:
                 db.execute("ALTER TABLE schemes ADD COLUMN source_url TEXT NOT NULL DEFAULT ''")
@@ -480,6 +788,52 @@ def initialize_database() -> None:
                 db.execute("ALTER TABLE schemes ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP")
             if "updated_at" not in columns:
                 db.execute("ALTER TABLE schemes ADD COLUMN updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP")
+            feed_columns = {
+                column["name"]
+                for column in db.execute("PRAGMA table_info(scheme_discovery_feeds)").fetchall()
+            }
+            if "state" not in feed_columns:
+                db.execute("ALTER TABLE scheme_discovery_feeds ADD COLUMN state TEXT NOT NULL DEFAULT ''")
+        ensure_columns(db, "profiles", {
+            "district": "TEXT NOT NULL DEFAULT ''",
+        })
+        ensure_columns(db, "schemes", {
+            "government_level": "TEXT NOT NULL DEFAULT 'central'",
+            "min_income": "INTEGER",
+            "applicability_scope": "TEXT NOT NULL DEFAULT 'national'",
+            "region_code": "TEXT NOT NULL DEFAULT ''",
+            "districts": "TEXT NOT NULL DEFAULT '[]'",
+            "objectives": "TEXT NOT NULL DEFAULT ''",
+            "eligibility_criteria": "TEXT NOT NULL DEFAULT ''",
+            "beneficiary_categories": "TEXT NOT NULL DEFAULT '[]'",
+            "occupation_restrictions": "TEXT NOT NULL DEFAULT '[]'",
+            "application_procedure": "TEXT NOT NULL DEFAULT ''",
+            "application_start_date": "TEXT",
+            "application_deadline": "TEXT",
+            "scheme_valid_from": "TEXT",
+            "scheme_valid_until": "TEXT",
+            "source_publication_date": "TEXT",
+            "last_updated_at": "TEXT",
+            "lifecycle_status": "TEXT NOT NULL DEFAULT 'pending_approval'",
+        })
+        db.execute(
+            """UPDATE schemes SET application_deadline = deadline
+            WHERE application_deadline IS NULL AND deadline IS NOT NULL"""
+        )
+        db.execute(
+            """UPDATE schemes SET lifecycle_status = CASE
+                WHEN status = 'published' THEN 'active'
+                WHEN status = 'inactive' THEN 'archived'
+                WHEN status = 'rejected' THEN 'rejected'
+                ELSE 'pending_approval' END
+            WHERE lifecycle_status IS NULL OR lifecycle_status = ''
+                OR (lifecycle_status = 'pending_approval' AND status = 'published')"""
+        )
+        db.execute(
+            """UPDATE schemes SET applicability_scope = 'state', government_level = 'state'
+            WHERE states IS NOT NULL AND states NOT IN ('', '[]')
+                AND applicability_scope = 'national'"""
+        )
         db.execute("CREATE INDEX IF NOT EXISTS idx_schemes_status ON schemes(status)")
         db.executemany(
             "UPDATE schemes SET source_url = ? WHERE id = ? AND (source_url IS NULL OR source_url = '')",
@@ -530,7 +884,12 @@ def initialize_database() -> None:
                 ],
             )
         seed_national_schemes(db)
-        seed_default_discovery_feed(db)
+        seed_scheme_regions(db)
+        seed_initial_scheme_sources(db)
+        db.execute(
+            "INSERT INTO schema_migrations(version) VALUES (?) ON CONFLICT(version) DO NOTHING",
+            (1,),
+        )
         demo = db.execute("SELECT id FROM users WHERE email = ?", ("demo@pahunch.in",)).fetchone()
         if not DATABASE_URL and not demo:
             cursor = db.execute(
@@ -544,21 +903,44 @@ def initialize_database() -> None:
 def expire_due_schemes(today: date | None = None) -> int:
     current_date = (today or date.today()).isoformat()
     with connect_db() as db:
-        expired = db.execute(
-            "SELECT id FROM schemes WHERE status = 'published' AND deadline IS NOT NULL AND deadline < ?",
+        application_expired = db.execute(
+            """SELECT id FROM schemes WHERE status = 'published'
+            AND COALESCE(application_deadline, deadline) IS NOT NULL
+            AND COALESCE(application_deadline, deadline) < ?""",
             (current_date,),
         ).fetchall()
-        if not expired:
-            return 0
+        validity_expired = db.execute(
+            """SELECT id FROM schemes WHERE status = 'published'
+            AND scheme_valid_until IS NOT NULL AND scheme_valid_until < ?""",
+            (current_date,),
+        ).fetchall()
         db.execute(
-            """UPDATE schemes SET status = 'inactive', application_status = 'closed',
+            """UPDATE schemes SET application_status = 'closed',
+            lifecycle_status = CASE WHEN lifecycle_status = 'active'
+                THEN 'application_closed' ELSE lifecycle_status END,
             updated_at = CURRENT_TIMESTAMP
-            WHERE status = 'published' AND deadline IS NOT NULL AND deadline < ?""",
+            WHERE status = 'published'
+            AND COALESCE(application_deadline, deadline) IS NOT NULL
+            AND COALESCE(application_deadline, deadline) < ?
+            AND application_status <> 'closed'""",
             (current_date,),
         )
-    _scheme_cache.clear()
-    _logger.info("Archived %d schemes whose application deadline passed", len(expired))
-    return len(expired)
+        db.execute(
+            """UPDATE schemes SET status = 'inactive', lifecycle_status = 'expired',
+            updated_at = CURRENT_TIMESTAMP
+            WHERE status = 'published' AND scheme_valid_until IS NOT NULL
+            AND scheme_valid_until < ?""",
+            (current_date,),
+        )
+    changed_ids = {row["id"] for row in application_expired}
+    changed_ids.update(row["id"] for row in validity_expired)
+    if changed_ids:
+        _scheme_cache.clear()
+        _logger.info(
+            "Closed expired application windows and archived expired schemes for %d records",
+            len(changed_ids),
+        )
+    return len(changed_ids)
 
 
 def _run_scheme_expiry_scheduler() -> None:
@@ -591,17 +973,14 @@ def on_startup() -> None:
             daemon=True,
         )
         _scheme_monitor_thread.start()
-    if SCHEME_FEED_CHECK_INTERVAL_HOURS > 0:
-        _scheme_feed_stop.clear()
-        global _scheme_feed_thread
-        _scheme_feed_thread = threading.Thread(
-            target=_run_scheme_feed_discovery_scheduler,
-            name="pahunch-scheme-feed-discovery",
+        _scheme_registry_stop.clear()
+        global _scheme_registry_thread
+        _scheme_registry_thread = threading.Thread(
+            target=_run_registered_scheme_source_scheduler,
+            name="pahunch-registered-scheme-source-scheduler",
             daemon=True,
         )
-        _scheme_feed_thread.start()
-
-
+        _scheme_registry_thread.start()
 def _run_scheme_source_monitor() -> None:
     if _scheme_monitor_stop.wait(60):
         return
@@ -616,7 +995,7 @@ def _run_scheme_source_monitor() -> None:
             _logger.exception("Scheduled scheme source check could not update the database")
         else:
             _logger.info(
-                "Scheduled scheme source check completed: %d checked, %d changed, %d errors",
+                "Scheduled legacy scheme source check completed: %d checked, %d changed, %d errors",
                 result["checked"],
                 result["changed"],
                 result["errors"],
@@ -625,26 +1004,26 @@ def _run_scheme_source_monitor() -> None:
             return
 
 
-def _run_scheme_feed_discovery_scheduler() -> None:
-    if _scheme_feed_stop.wait(60):
+def _run_registered_scheme_source_scheduler() -> None:
+    if _scheme_registry_stop.wait(60):
         return
-    from backend.scheme_feed_discovery import scan_discovery_feeds
+    from backend.scheme_source_monitor import SourceCheckBusy, scan_registered_sources
 
-    while not _scheme_feed_stop.is_set():
+    while not _scheme_registry_stop.is_set():
         try:
-            discovery = scan_discovery_feeds()
-        except RuntimeError:
-            _logger.info("Skipped scheduled official-feed scan because another scan is running")
+            result = scan_registered_sources()
+        except SourceCheckBusy:
+            _logger.info("Skipped registered scheme source scan because another worker owns the scan lock")
         except (sqlite3.Error, psycopg.Error):
-            _logger.exception("Scheduled official-feed scan could not update the database")
+            _logger.exception("Registered scheme source scan could not update the database")
         else:
             _logger.info(
-                "Scheduled official-feed scan completed: %d feeds, %d candidates, %d errors",
-                discovery["feeds_checked"],
-                discovery["imported"],
-                discovery["errors"],
+                "Registered scheme source scan completed: %d sources, %d candidates, %d errors",
+                result["checked"],
+                result["candidates"],
+                result["errors"],
             )
-        if _scheme_feed_stop.wait(SCHEME_FEED_CHECK_INTERVAL_HOURS * 3600):
+        if _scheme_registry_stop.wait(min(1, SCHEME_SOURCE_CHECK_INTERVAL_HOURS) * 3600):
             return
 
 
@@ -656,10 +1035,10 @@ def stop_scheme_source_monitor() -> None:
 
 
 @app.on_event("shutdown")
-def stop_scheme_feed_scheduler() -> None:
-    _scheme_feed_stop.set()
-    if _scheme_feed_thread:
-        _scheme_feed_thread.join(timeout=2)
+def stop_scheme_registry_scheduler() -> None:
+    _scheme_registry_stop.set()
+    if _scheme_registry_thread:
+        _scheme_registry_thread.join(timeout=2)
 
 
 @app.on_event("shutdown")
@@ -707,8 +1086,17 @@ def admin_user(user: Any = Depends(current_user)) -> Any:
 def profile_for(user_id: int, db: DatabaseConnection) -> dict[str, Any]:
     row = db.execute("SELECT * FROM profiles WHERE user_id = ?", (user_id,)).fetchone()
     if not row:
-        return {"age": None, "annual_income": None, "state": "", "category": "", "gender": ""}
-    return dict(row)
+        return {
+            "age": None,
+            "annual_income": None,
+            "state": "",
+            "district": "",
+            "category": "",
+            "gender": "",
+        }
+    profile = dict(row)
+    profile.setdefault("district", "")
+    return profile
 
 
 def profile_is_complete(profile: dict[str, Any]) -> bool:
@@ -727,7 +1115,15 @@ def require_complete_profile(user_id: int, db: DatabaseConnection) -> dict[str, 
 
 def scheme_dict(row: Any) -> dict[str, Any]:
     scheme = dict(row)
-    for field in ("states", "categories", "genders", "documents"):
+    for field in (
+        "states",
+        "districts",
+        "categories",
+        "genders",
+        "documents",
+        "beneficiary_categories",
+        "occupation_restrictions",
+    ):
         if scheme.get(field) not in (None, ""):
             try:
                 scheme[field] = json.loads(scheme[field])
@@ -740,7 +1136,46 @@ def scheme_dict(row: Any) -> dict[str, Any]:
     scheme["window_notes"] = scheme.get("window_notes", "")
     scheme["eligibility_notes"] = scheme.get("eligibility_notes", "")
     scheme["catalog_source"] = scheme.get("catalog_source", "manual")
+    scheme["government_level"] = scheme.get("government_level", "central")
+    scheme["applicability_scope"] = scheme.get("applicability_scope", "national")
+    scheme["region_code"] = scheme.get("region_code", "")
+    scheme["objectives"] = scheme.get("objectives", "")
+    scheme["eligibility_criteria"] = scheme.get("eligibility_criteria", "")
+    scheme["application_procedure"] = scheme.get("application_procedure", "")
+    scheme["lifecycle_status"] = scheme.get(
+        "lifecycle_status",
+        "active" if scheme["status"] == "published" else "pending_approval",
+    )
+    scheme["application_deadline"] = scheme.get("application_deadline") or scheme.get("deadline")
     return scheme
+
+
+def normalized_state_name(state: str | None) -> str:
+    value = (state or "").strip().casefold()
+    if value == "pb":
+        return "punjab"
+    for code, name, _region_type in SCHEME_REGIONS:
+        if value in {code.casefold(), code.removeprefix("IN-").casefold(), name.casefold()}:
+            return name.casefold()
+    return value
+
+
+def scheme_available_in_state(
+    scheme: dict[str, Any],
+    state: str | None,
+    district: str | None = None,
+) -> bool:
+    states = scheme.get("states") or []
+    if states and not any(
+        normalized_state_name(str(scheme_state)) == normalized_state_name(state)
+        for scheme_state in states
+    ):
+        return False
+    districts = scheme.get("districts") or []
+    return not districts or any(
+        str(scheme_district).strip().casefold() == (district or "").strip().casefold()
+        for scheme_district in districts
+    )
 
 
 def record_audit(actor_user_id: int | None, action_type: str, entity_type: str, entity_id: str, before_data: dict[str, Any] | None = None, after_data: dict[str, Any] | None = None) -> None:
@@ -752,8 +1187,8 @@ def record_audit(actor_user_id: int | None, action_type: str, entity_type: str, 
                 action_type,
                 entity_type,
                 entity_id,
-                json.dumps(before_data or {}),
-                json.dumps(after_data or {}),
+                json.dumps(before_data or {}, default=str),
+                json.dumps(after_data or {}, default=str),
             ),
         )
 
@@ -767,16 +1202,18 @@ def eligibility_reasons(scheme: dict[str, Any], profile: dict[str, Any]) -> list
             reasons.append(f"You need to be at least {scheme['min_age']} years old.")
         elif scheme["max_age"] is not None and profile["age"] > scheme["max_age"]:
             reasons.append(f"This scheme is for applicants up to {scheme['max_age']} years old.")
-    if scheme["max_income"] is not None:
+    if scheme.get("min_income") is not None or scheme["max_income"] is not None:
         if profile["annual_income"] is None:
             reasons.append("Add your annual household income to check this scheme's criteria.")
-        elif profile["annual_income"] > scheme["max_income"]:
+        elif scheme.get("min_income") is not None and profile["annual_income"] < scheme["min_income"]:
+            reasons.append(f"Annual household income must be at least ₹{scheme['min_income']:,}.")
+        elif scheme["max_income"] is not None and profile["annual_income"] > scheme["max_income"]:
             reasons.append(f"Annual household income must be ₹{scheme['max_income']:,} or less.")
-    if scheme["states"]:
+    if scheme["states"] or scheme.get("districts"):
         if not profile["state"]:
             reasons.append("Add your state to check this scheme's criteria.")
-        elif profile["state"] not in scheme["states"]:
-            reasons.append("This scheme is not available in your state.")
+        elif not scheme_available_in_state(scheme, profile["state"], profile.get("district")):
+            reasons.append("This scheme is not available in your region.")
     if scheme["categories"]:
         if not profile["category"]:
             reasons.append("Add your social category to check this scheme's criteria.")
@@ -796,7 +1233,10 @@ def eligibility_status(scheme: dict[str, Any], profile: dict[str, Any]) -> str:
         return "not_eligible"
     has_profile_criteria = any(
         scheme.get(field) not in (None, "", [])
-        for field in ("min_age", "max_age", "max_income", "states", "categories", "genders")
+        for field in (
+            "min_age", "max_age", "min_income", "max_income", "states", "districts",
+            "categories", "genders",
+        )
     )
     if reasons or scheme.get("eligibility_notes") or not has_profile_criteria:
         return "possibly_eligible"
@@ -816,14 +1256,15 @@ def matched_eligibility_criteria(scheme: dict[str, Any], profile: dict[str, Any]
     income = profile.get("annual_income")
     if (
         income is not None
-        and scheme.get("max_income") is not None
-        and income <= scheme["max_income"]
+        and (scheme.get("min_income") is not None or scheme.get("max_income") is not None)
+        and (scheme.get("min_income") is None or income >= scheme["min_income"])
+        and (scheme.get("max_income") is None or income <= scheme["max_income"])
     ):
         matches.append("annual_income")
     if (
         profile.get("state")
-        and scheme.get("states")
-        and profile["state"] in scheme["states"]
+        and (scheme.get("states") or scheme.get("districts"))
+        and scheme_available_in_state(scheme, profile["state"], profile.get("district"))
     ):
         matches.append("state")
     if (
@@ -847,7 +1288,10 @@ def assessed_scheme(scheme: dict[str, Any], profile: dict[str, Any]) -> dict[str
         reasons.append(scheme["eligibility_notes"])
     has_profile_criteria = any(
         scheme.get(field) not in (None, "", [])
-        for field in ("min_age", "max_age", "max_income", "states", "categories", "genders")
+        for field in (
+            "min_age", "max_age", "min_income", "max_income", "states", "districts",
+            "categories", "genders",
+        )
     )
     if not has_profile_criteria and not scheme.get("eligibility_notes"):
         reasons.append("Verified profile-based eligibility criteria are not available for this scheme.")
@@ -879,6 +1323,7 @@ class ProfileInput(BaseModel):
     age: int = Field(ge=0, le=120)
     annual_income: int = Field(ge=0, le=100_000_000)
     state: str = Field(min_length=2, max_length=80)
+    district: str = Field(default="", max_length=100)
     category: str = Field(default="", max_length=40)
     gender: str = Field(default="", max_length=30)
 
@@ -889,6 +1334,7 @@ class ProfilePatchInput(BaseModel):
     age: int | None = Field(default=None, ge=0, le=120)
     annual_income: int | None = Field(default=None, ge=0, le=100_000_000)
     state: str | None = Field(default=None, min_length=2, max_length=80)
+    district: str | None = Field(default=None, max_length=100)
     category: str | None = Field(default=None, max_length=40)
     gender: str | None = Field(default=None, max_length=30)
 
@@ -913,6 +1359,7 @@ class AssistantProfileUpdates(BaseModel):
     age: int | None = Field(default=None, ge=0, le=120)
     annual_income: int | None = Field(default=None, ge=0, le=100_000_000)
     state: str | None = Field(default=None, min_length=2, max_length=80)
+    district: str | None = Field(default=None, max_length=100)
     category: str | None = Field(default=None, max_length=40)
     gender: str | None = Field(default=None, max_length=30)
 
@@ -950,9 +1397,18 @@ class VolunteerReviewInput(BaseModel):
 
 
 class HelpRequestInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     scheme_id: str = Field(min_length=1, max_length=100)
+    help_topic: str = Field(pattern=r"^(scheme_information|documents|portal_navigation|other)$")
+    preferred_language: str = Field(pattern=r"^(en|hi|pa)$")
     message: str = Field(min_length=5, max_length=1000)
     contact_consent: bool
+
+
+class HelpRequestFeedbackInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    rating: int = Field(ge=1, le=5)
+    comment: str = Field(default="", max_length=500)
 
 
 class HelpMessageInput(BaseModel):
@@ -967,14 +1423,30 @@ class SchemeInput(BaseModel):
     category: str = Field(min_length=2, max_length=50)
     summary: str = Field(min_length=10, max_length=1000)
     benefit: str = Field(min_length=2, max_length=300)
+    min_income: int | None = Field(default=None, ge=0, le=100_000_000)
     max_income: int | None = Field(default=None, ge=0, le=100_000_000)
     min_age: int | None = Field(default=None, ge=0, le=120)
     max_age: int | None = Field(default=None, ge=0, le=120)
     states: list[str] = Field(default_factory=list, max_length=40)
+    districts: list[str] = Field(default_factory=list, max_length=400)
     categories: list[str] = Field(default_factory=list, max_length=10)
     genders: list[str] = Field(default_factory=list, max_length=5)
-    documents: list[str] = Field(min_length=1, max_length=20)
+    documents: list[str] = Field(default_factory=list, max_length=20)
     deadline: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    government_level: str = Field(default="central", pattern=r"^(central|state|ut|district|block)$")
+    applicability_scope: str = Field(default="national", pattern=r"^(national|state|district|block)$")
+    region_code: str = Field(default="IN", max_length=20)
+    objectives: str = Field(default="", max_length=2000)
+    eligibility_criteria: str = Field(default="", max_length=3000)
+    beneficiary_categories: list[str] = Field(default_factory=list, max_length=30)
+    occupation_restrictions: list[str] = Field(default_factory=list, max_length=30)
+    application_procedure: str = Field(default="", max_length=3000)
+    application_start_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    application_deadline: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    scheme_valid_from: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    scheme_valid_until: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    source_publication_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    last_updated_at: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     featured: bool = False
     source_url: str = Field(min_length=8, max_length=500)
     last_verified_at: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
@@ -992,10 +1464,25 @@ class SchemeImportInput(BaseModel):
     items: list[SchemeImportItem] = Field(min_length=1, max_length=100)
 
 
-class SchemeDiscoveryFeedInput(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-    name: str = Field(min_length=2, max_length=100)
-    feed_url: str = Field(min_length=12, max_length=500)
+class SchemeSourceInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    name: str = Field(min_length=2, max_length=160)
+    source_url: str = Field(min_length=12, max_length=1000)
+    government_level: str = Field(pattern=r"^(central|state|ut|district|block)$")
+    region_code: str = Field(default="IN", max_length=20)
+    state: str = Field(default="", max_length=80)
+    district: str = Field(default="", max_length=100)
+    department: str = Field(default="", max_length=160)
+    source_type: str = Field(pattern=r"^(webpage|pdf|api|sitemap)$")
+    monitoring_interval_hours: int = Field(default=168, ge=1, le=720)
+    active: bool = True
+
+
+class SchemeDiscoveryReviewInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    action: str = Field(pattern=r"^(approve|reject)$")
+    notes: str = Field(default="", max_length=1000)
+    scheme: SchemeInput | None = None
 
 
 def validate_scheme_input(payload: SchemeInput) -> dict[str, Any]:
@@ -1012,18 +1499,55 @@ def validate_scheme_input(payload: SchemeInput) -> dict[str, Any]:
         or parsed_url.password is not None
     ):
         raise HTTPException(status_code=422, detail="Scheme source URL must use HTTPS")
-    for field_name, value in (("deadline", payload.deadline), ("last_verified_at", payload.last_verified_at)):
+    date_fields = (
+        "deadline",
+        "last_verified_at",
+        "application_start_date",
+        "application_deadline",
+        "scheme_valid_from",
+        "scheme_valid_until",
+        "source_publication_date",
+        "last_updated_at",
+    )
+    for field_name in date_fields:
+        value = getattr(payload, field_name)
         if value:
             try:
                 date.fromisoformat(value)
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=f"{field_name} must be a valid calendar date") from error
+    if payload.min_income is not None and payload.max_income is not None and payload.min_income > payload.max_income:
+        raise HTTPException(status_code=422, detail="Minimum income cannot exceed maximum income")
+    if payload.application_start_date and payload.application_deadline and (
+        payload.application_start_date > payload.application_deadline
+    ):
+        raise HTTPException(status_code=422, detail="Application start date cannot follow its deadline")
+    if payload.scheme_valid_from and payload.scheme_valid_until and (
+        payload.scheme_valid_from > payload.scheme_valid_until
+    ):
+        raise HTTPException(status_code=422, detail="Scheme validity start cannot follow its end")
+    if payload.applicability_scope != "national" and not payload.states:
+        raise HTTPException(status_code=422, detail="Regional schemes must list applicable states or territories")
+    if payload.applicability_scope in {"district", "block"} and (
+        not payload.states or not payload.districts
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="District-scoped schemes must list their state and applicable districts",
+        )
     return {
-        **payload.model_dump(exclude={"states", "categories", "genders", "documents", "last_verified_at", "is_sample_data"}),
+        **payload.model_dump(exclude={
+            "states", "districts", "categories", "genders", "documents",
+            "beneficiary_categories", "occupation_restrictions", "last_verified_at",
+            "is_sample_data",
+        }),
         "states": json.dumps(payload.states),
+        "districts": json.dumps(payload.districts),
         "categories": json.dumps(payload.categories),
         "genders": json.dumps([gender.lower() for gender in payload.genders]),
         "documents": json.dumps(payload.documents),
+        "beneficiary_categories": json.dumps(payload.beneficiary_categories),
+        "occupation_restrictions": json.dumps(payload.occupation_restrictions),
         "featured": int(payload.featured),
         "last_verified_at": "",
         "application_status": payload.application_status,
@@ -1046,9 +1570,9 @@ def insert_scheme_record(
             "Imported from a dataset; requires administrator review."
             if catalog_source == "dataset_import"
             else (
-                "Discovered in an official announcement feed. Verify the scheme details, "
+                "Discovered by official web scraping. Verify the source, scheme details, "
                 "eligibility, benefit, application dates, documents, and application URL before publishing."
-                if catalog_source == "official_feed"
+                if catalog_source == "web_scrape"
                 else ""
             )
         ),
@@ -1057,8 +1581,13 @@ def insert_scheme_record(
         "catalog_source": catalog_source,
     }
     columns = (
-        "id", "name", "department", "category", "summary", "benefit", "max_income",
-        "min_age", "max_age", "states", "categories", "genders", "documents",
+        "id", "name", "department", "category", "summary", "benefit", "min_income",
+        "max_income", "min_age", "max_age", "states", "districts", "categories",
+        "genders", "documents", "government_level", "applicability_scope",
+        "region_code", "objectives", "eligibility_criteria", "beneficiary_categories",
+        "occupation_restrictions", "application_procedure", "application_start_date",
+        "application_deadline", "scheme_valid_from", "scheme_valid_until",
+        "source_publication_date", "last_updated_at",
         "deadline", "featured", "source_url", "last_verified_at", "application_status",
         "window_notes", "eligibility_notes", "is_sample_data", "status", "approval_notes",
         "approved_by", "approved_at", "catalog_source",
@@ -1177,6 +1706,42 @@ def require_approved_volunteer(user: Any, db: DatabaseConnection) -> None:
         raise HTTPException(status_code=403, detail="Approved volunteer access required")
 
 
+def assign_open_help_requests(db: DatabaseConnection) -> None:
+    if db.postgres:
+        db.execute(
+            "SELECT user_id FROM volunteer_applications ORDER BY user_id FOR UPDATE"
+        ).fetchall()
+
+    waiting_requests = db.execute(
+        """SELECT id, citizen_user_id FROM help_requests
+        WHERE status = 'open' AND claimed_by IS NULL
+        ORDER BY created_at, id"""
+    ).fetchall()
+
+    for help_request in waiting_requests:
+        volunteer = db.execute(
+            """SELECT u.id, COUNT(active.id) AS active_requests
+            FROM users u
+            JOIN volunteer_applications va ON va.user_id = u.id
+            LEFT JOIN help_requests active
+              ON active.claimed_by = u.id AND active.status = 'claimed'
+            WHERE va.status = 'approved' AND u.id <> ?
+            GROUP BY u.id
+            ORDER BY COUNT(active.id), u.id
+            LIMIT 1""",
+            (help_request["citizen_user_id"],),
+        ).fetchone()
+        if not volunteer:
+            continue
+
+        db.execute(
+            """UPDATE help_requests
+            SET status = 'claimed', claimed_by = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'open' AND claimed_by IS NULL""",
+            (volunteer["id"], help_request["id"]),
+        )
+
+
 def help_request_dict(row: Any) -> dict[str, Any]:
     request = dict(row)
     request["contact_consent"] = bool(request.get("contact_consent"))
@@ -1239,6 +1804,12 @@ def review_volunteer_application(
     user: Any = Depends(admin_user),
 ) -> dict[str, Any]:
     with connect_db() as db:
+        if payload.action == "approve":
+            db.execute(
+                "SELECT user_id FROM volunteer_applications ORDER BY user_id FOR UPDATE"
+                if db.postgres
+                else "SELECT user_id FROM volunteer_applications ORDER BY user_id"
+            ).fetchall()
         existing = db.execute(
             "SELECT * FROM volunteer_applications WHERE user_id = ?",
             (volunteer_user_id,),
@@ -1253,19 +1824,7 @@ def review_volunteer_application(
             (next_status, user["id"], volunteer_user_id),
         )
         if next_status == "approved":
-            available_volunteers = db.execute(
-                """SELECT COUNT(*) AS total FROM volunteer_applications va
-                WHERE va.status = 'approved'"""
-            ).fetchone()["total"]
-        else:
-            available_volunteers = 0
-        if available_volunteers == 1:
-            db.execute(
-                """UPDATE help_requests
-                SET status = 'claimed', claimed_by = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE status = 'open' AND claimed_by IS NULL AND citizen_user_id <> ?""",
-                (volunteer_user_id, volunteer_user_id),
-            )
+            assign_open_help_requests(db)
         reviewed = db.execute(
             """SELECT va.user_id, va.message, va.status, va.created_at, va.reviewed_at,
             u.full_name, u.email FROM volunteer_applications va
@@ -1282,33 +1841,30 @@ def create_help_request(payload: HelpRequestInput, user: Any = Depends(current_u
         raise HTTPException(status_code=422, detail="Consent is required before sharing your contact details with an approved volunteer.")
     with connect_db() as db:
         scheme = db.execute(
-            "SELECT id FROM schemes WHERE id = ? AND status = 'published'",
+            "SELECT * FROM schemes WHERE id = ? AND status = 'published'",
             (payload.scheme_id,),
         ).fetchone()
-        if not scheme:
+        profile = profile_for(user["id"], db)
+        if not scheme or not scheme_available_in_state(
+            scheme_dict(scheme), profile.get("state"), profile.get("district")
+        ):
             raise HTTPException(status_code=404, detail="Published scheme not found")
-        volunteer = db.execute(
-            """SELECT u.id FROM users u
-            JOIN volunteer_applications va ON va.user_id = u.id
-            WHERE va.status = 'approved' AND u.id <> ?
-            ORDER BY (
-                SELECT COUNT(*) FROM help_requests active
-                WHERE active.claimed_by = u.id AND active.status = 'claimed'
-            ), u.id
-            LIMIT 1""",
-            (user["id"],),
-        ).fetchone()
-        assigned_volunteer_id = volunteer["id"] if volunteer else None
-        request_status = "claimed" if assigned_volunteer_id is not None else "open"
         created = db.execute(
             """INSERT INTO help_requests(
-                citizen_user_id, scheme_id, message, contact_consent, status, claimed_by
-            ) VALUES (?, ?, ?, 1, ?, ?) RETURNING id""",
-            (user["id"], payload.scheme_id, payload.message, request_status, assigned_volunteer_id),
+                citizen_user_id, scheme_id, help_topic, preferred_language, message,
+                contact_consent, status, claimed_by
+            ) VALUES (?, ?, ?, ?, ?, 1, 'open', NULL) RETURNING id""",
+            (
+                user["id"], payload.scheme_id, payload.help_topic, payload.preferred_language,
+                payload.message,
+            ),
         ).fetchone()
+        assign_open_help_requests(db)
         result = db.execute(
-            """SELECT hr.id, hr.scheme_id, s.name AS scheme_name, hr.message, hr.status,
-            hr.contact_consent, hr.created_at, hr.claimed_by, v.full_name AS volunteer_name
+            """SELECT hr.id, hr.scheme_id, s.name AS scheme_name, hr.help_topic,
+            hr.preferred_language, hr.message, hr.status, hr.contact_consent,
+            hr.feedback_rating, hr.feedback_comment, hr.feedback_at,
+            hr.created_at, hr.claimed_by, v.full_name AS volunteer_name
             FROM help_requests hr JOIN schemes s ON s.id = hr.scheme_id
             LEFT JOIN users v ON v.id = hr.claimed_by
             WHERE hr.id = ? AND hr.citizen_user_id = ?""",
@@ -1318,7 +1874,7 @@ def create_help_request(payload: HelpRequestInput, user: Any = Depends(current_u
     response = help_request_dict(result)
     response["assignment_message"] = (
         f"Your request was assigned to {result['volunteer_name']}."
-        if assigned_volunteer_id is not None
+        if result["claimed_by"] is not None
         else "Your request is queued. An approved volunteer will be assigned when one is available."
     )
     return response
@@ -1327,24 +1883,63 @@ def create_help_request(payload: HelpRequestInput, user: Any = Depends(current_u
 @app.get("/api/v1/help-requests/schemes")
 def list_help_request_schemes(user: Any = Depends(current_user)) -> dict[str, Any]:
     with connect_db() as db:
+        profile = profile_for(user["id"], db)
         records = db.execute(
-            "SELECT id, name, category FROM schemes WHERE status = 'published' ORDER BY name"
+            "SELECT id, name, category, states FROM schemes WHERE status = 'published' ORDER BY name"
         ).fetchall()
-    return {"items": [dict(record) for record in records], "total": len(records)}
+    items = [
+        {key: value for key, value in dict(record).items() if key != "states"}
+        for record in records
+        if scheme_available_in_state(
+            scheme_dict(record), profile.get("state"), profile.get("district")
+        )
+    ]
+    return {"items": items, "total": len(items)}
 
 
 @app.get("/api/v1/help-requests")
 def list_citizen_help_requests(user: Any = Depends(current_user)) -> dict[str, Any]:
     with connect_db() as db:
         records = db.execute(
-            """SELECT hr.id, hr.scheme_id, s.name AS scheme_name, hr.message, hr.status,
-            hr.contact_consent, hr.created_at, hr.claimed_by, v.full_name AS volunteer_name
+            """SELECT hr.id, hr.scheme_id, s.name AS scheme_name, hr.help_topic,
+            hr.preferred_language, hr.message, hr.status, hr.contact_consent,
+            hr.feedback_rating, hr.feedback_comment, hr.feedback_at,
+            hr.created_at, hr.claimed_by, v.full_name AS volunteer_name
             FROM help_requests hr JOIN schemes s ON s.id = hr.scheme_id
             LEFT JOIN users v ON v.id = hr.claimed_by
             WHERE hr.citizen_user_id = ? ORDER BY hr.created_at DESC""",
             (user["id"],),
         ).fetchall()
     return {"items": [help_request_dict(row) for row in records], "total": len(records)}
+
+
+@app.post("/api/v1/help-requests/{request_id}/feedback", status_code=201)
+def submit_help_request_feedback(
+    request_id: int,
+    payload: HelpRequestFeedbackInput,
+    user: Any = Depends(current_user),
+) -> dict[str, Any]:
+    with connect_db() as db:
+        updated = db.execute(
+            """UPDATE help_requests
+            SET feedback_rating = ?, feedback_comment = ?, feedback_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND citizen_user_id = ? AND status = 'completed'
+            AND feedback_rating IS NULL
+            RETURNING id, feedback_rating, feedback_comment, feedback_at""",
+            (payload.rating, payload.comment, request_id, user["id"]),
+        ).fetchone()
+        if not updated:
+            existing = db.execute(
+                """SELECT status, feedback_rating FROM help_requests
+                WHERE id = ? AND citizen_user_id = ?""",
+                (request_id, user["id"]),
+            ).fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Completed help request not found")
+            if existing["status"] != "completed":
+                raise HTTPException(status_code=409, detail="Feedback is available after the volunteer marks the request complete")
+            raise HTTPException(status_code=409, detail="Feedback has already been submitted for this request")
+    return dict(updated)
 
 
 @app.delete("/api/v1/help-requests/{request_id}")
@@ -1394,6 +1989,49 @@ def help_chat_request(request_id: int, user: Any, db: DatabaseConnection) -> Any
     return record
 
 
+@app.websocket("/api/v1/help-requests/{request_id}/chat")
+async def help_chat_websocket(websocket: WebSocket, request_id: int) -> None:
+    await websocket.accept()
+    try:
+        auth_message = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+        if not isinstance(auth_message, dict) or not isinstance(auth_message.get("token"), str):
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+        claims = decode_token(auth_message["token"])
+        user_id = claims.get("sub")
+        with connect_db() as db:
+            user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not user:
+                raise HTTPException(status_code=401, detail="Account no longer exists")
+            help_chat_request(request_id, user, db)
+            records = db.execute(
+                """SELECT hm.id, hm.sender_user_id, u.full_name AS sender_name,
+                hm.message, hm.created_at
+                FROM help_messages hm JOIN users u ON u.id = hm.sender_user_id
+                WHERE hm.help_request_id = ? ORDER BY hm.id DESC LIMIT 200""",
+                (request_id,),
+            ).fetchall()
+        history = [dict(record) for record in reversed(records)]
+        for item in history:
+            item["created_at"] = utc_timestamp(item["created_at"])
+        help_chat_connections.connect(request_id, websocket)
+        await websocket.send_json({"type": "ready", "items": history})
+        while True:
+            await websocket.receive_text()
+            await websocket.close(code=1008, reason="Unexpected chat event")
+            break
+    except asyncio.TimeoutError:
+        await websocket.close(code=1008, reason="Authentication timed out")
+    except ValueError:
+        await websocket.close(code=1008, reason="Invalid authentication message")
+    except HTTPException as error:
+        await websocket.close(code=1008, reason=error.detail)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        help_chat_connections.disconnect(request_id, websocket)
+
+
 @app.get("/api/v1/help-requests/{request_id}/messages")
 def list_help_messages(request_id: int, user: Any = Depends(current_user)) -> dict[str, Any]:
     with connect_db() as db:
@@ -1412,7 +2050,7 @@ def list_help_messages(request_id: int, user: Any = Depends(current_user)) -> di
 
 
 @app.post("/api/v1/help-requests/{request_id}/messages", status_code=201)
-def create_help_message(
+async def create_help_message(
     request_id: int,
     payload: HelpMessageInput,
     user: Any = Depends(current_user),
@@ -1435,6 +2073,10 @@ def create_help_message(
         ).fetchone()
     response = dict(record)
     response["created_at"] = utc_timestamp(response["created_at"])
+    await help_chat_connections.broadcast(
+        request_id,
+        {"type": "message", "item": response},
+    )
     return response
 
 
@@ -1442,18 +2084,10 @@ def create_help_message(
 def list_volunteer_help_requests(user: Any = Depends(current_user)) -> dict[str, Any]:
     with connect_db() as db:
         require_approved_volunteer(user, db)
-        available_volunteers = db.execute(
-            "SELECT COUNT(*) AS total FROM volunteer_applications WHERE status = 'approved'"
-        ).fetchone()["total"]
-        if available_volunteers == 1:
-            db.execute(
-                """UPDATE help_requests
-                SET status = 'claimed', claimed_by = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE status = 'open' AND claimed_by IS NULL AND citizen_user_id <> ?""",
-                (user["id"], user["id"]),
-            )
+        assign_open_help_requests(db)
         records = db.execute(
-            """SELECT hr.id, hr.scheme_id, s.name AS scheme_name, hr.message, hr.status,
+            """SELECT hr.id, hr.scheme_id, s.name AS scheme_name, hr.help_topic,
+            hr.preferred_language, hr.message, hr.status,
             hr.created_at, hr.claimed_by,
             CASE WHEN hr.claimed_by = ? THEN c.full_name ELSE NULL END AS citizen_name,
             CASE WHEN hr.claimed_by = ? AND hr.contact_consent = 1 THEN c.email ELSE NULL END AS citizen_email
@@ -1478,7 +2112,8 @@ def claim_help_request(request_id: int, user: Any = Depends(current_user)) -> di
         if not claimed:
             raise HTTPException(status_code=409, detail="This request is no longer available to claim")
         result = db.execute(
-            """SELECT hr.id, hr.scheme_id, s.name AS scheme_name, hr.message, hr.status,
+            """SELECT hr.id, hr.scheme_id, s.name AS scheme_name, hr.help_topic,
+            hr.preferred_language, hr.message, hr.status,
             hr.created_at, c.full_name AS citizen_name,
             CASE WHEN hr.contact_consent = 1 THEN c.email ELSE NULL END AS citizen_email
             FROM help_requests hr JOIN schemes s ON s.id = hr.scheme_id
@@ -1520,11 +2155,15 @@ def get_profile(user: Any = Depends(current_user)) -> dict[str, Any]:
 def update_profile(payload: ProfileInput, user: Any = Depends(current_user)) -> dict[str, Any]:
     with connect_db() as db:
         db.execute(
-            """INSERT INTO profiles(user_id, age, annual_income, state, category, gender, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """INSERT INTO profiles(user_id, age, annual_income, state, district, category, gender, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(user_id) DO UPDATE SET age=excluded.age, annual_income=excluded.annual_income,
-            state=excluded.state, category=excluded.category, gender=excluded.gender, updated_at=CURRENT_TIMESTAMP""",
-            (user["id"], payload.age, payload.annual_income, payload.state, payload.category, payload.gender),
+            state=excluded.state, district=excluded.district, category=excluded.category,
+            gender=excluded.gender, updated_at=CURRENT_TIMESTAMP""",
+            (
+                user["id"], payload.age, payload.annual_income, payload.state,
+                payload.district, payload.category, payload.gender,
+            ),
         )
         return profile_for(user["id"], db)
 
@@ -1542,16 +2181,18 @@ def patch_profile(payload: ProfilePatchInput, user: Any = Depends(current_user))
             profile = profile_for(user["id"], db)
             profile.update(updates)
             db.execute(
-                """INSERT INTO profiles(user_id, age, annual_income, state, category, gender, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                """INSERT INTO profiles(user_id, age, annual_income, state, district, category, gender, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(user_id) DO UPDATE SET age=excluded.age,
                 annual_income=excluded.annual_income, state=excluded.state,
-                category=excluded.category, gender=excluded.gender, updated_at=CURRENT_TIMESTAMP""",
+                district=excluded.district, category=excluded.category,
+                gender=excluded.gender, updated_at=CURRENT_TIMESTAMP""",
                 (
                     user["id"],
                     profile.get("age"),
                     profile.get("annual_income"),
                     profile.get("state") or "",
+                    profile.get("district") or "",
                     profile.get("category") or "",
                     profile.get("gender") or "",
                 ),
@@ -1566,7 +2207,8 @@ def list_profiles(user: Any = Depends(admin_user)) -> dict[str, Any]:
     with connect_db() as db:
         records = db.execute(
             """SELECT u.id AS user_id, u.full_name, u.email, u.role, u.created_at AS account_created_at,
-            p.age, p.annual_income, p.state, p.category, p.gender, p.updated_at AS profile_updated_at
+            p.age, p.annual_income, p.state, p.district, p.category, p.gender,
+            p.updated_at AS profile_updated_at
             FROM users u LEFT JOIN profiles p ON p.user_id = u.id
             ORDER BY u.created_at DESC, u.id DESC"""
         ).fetchall()
@@ -1602,12 +2244,580 @@ def list_scheme_source_checks(user: Any = Depends(admin_user)) -> dict[str, Any]
     return get_source_checks()
 
 
+@app.get("/api/v1/admin/scheme-regions")
+def list_scheme_regions(user: Any = Depends(admin_user)) -> dict[str, Any]:
+    with connect_db() as db:
+        rows = db.execute(
+            "SELECT code, name, region_type FROM scheme_regions WHERE active = 1 ORDER BY region_type, name"
+        ).fetchall()
+    return {"items": [dict(row) for row in rows], "total": len(rows)}
+
+
+@app.get("/api/v1/admin/scheme-sources")
+def list_scheme_sources(user: Any = Depends(admin_user)) -> dict[str, Any]:
+    from backend.scheme_source_monitor import get_registered_sources
+
+    return get_registered_sources()
+
+
+@app.get("/api/v1/admin/scheme-discovery-candidates")
+def list_scheme_discovery_candidates(
+    status: str = Query(default="pending", pattern=r"^(pending|approved|rejected|all)$"),
+    user: Any = Depends(admin_user),
+) -> dict[str, Any]:
+    with connect_db() as db:
+        params: tuple[Any, ...] = ()
+        where = ""
+        if status != "all":
+            where = "WHERE c.status = ?"
+            params = (status,)
+        rows = db.execute(
+            f"""SELECT c.*, s.name AS source_name, s.government_level AS source_government_level,
+            s.region_code AS source_region_code, s.state AS source_state,
+            s.district AS source_district, s.department AS source_department,
+            sch.name AS scheme_name
+            FROM scheme_discovery_candidates c
+            LEFT JOIN scheme_sources s ON s.id = c.source_id
+            LEFT JOIN schemes sch ON sch.id = c.scheme_id
+            {where}
+            ORDER BY CASE c.status WHEN 'pending' THEN 0 ELSE 1 END,
+                c.first_discovered_at DESC, c.id DESC LIMIT 200""",
+            params,
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        for field in ("extracted_data", "previous_data", "changed_fields", "evidence"):
+            try:
+                item[field] = json.loads(item.get(field) or ("[]" if field == "changed_fields" else "{}"))
+            except (TypeError, json.JSONDecodeError):
+                item[field] = [] if field == "changed_fields" else {}
+        items.append(item)
+    return {"items": items, "total": len(items)}
+
+
+@app.get("/api/v1/admin/scheme-scan-logs")
+def list_scheme_scan_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    user: Any = Depends(admin_user),
+) -> dict[str, Any]:
+    with connect_db() as db:
+        rows = db.execute(
+            """SELECT l.id, l.source_id, s.name AS source_name, l.source_url,
+            l.started_at, l.completed_at, l.status, l.http_status, l.documents_found,
+            l.candidates_found, l.error, l.details
+            FROM source_scan_logs l
+            LEFT JOIN scheme_sources s ON s.id = l.source_id
+            ORDER BY l.started_at DESC, l.id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["details"] = json.loads(item.get("details") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            item["details"] = {}
+        items.append(item)
+    return {"items": items, "total": len(items)}
+
+
+@app.get("/api/v1/admin/scheme-monitoring-summary")
+def get_scheme_monitoring_summary(user: Any = Depends(admin_user)) -> dict[str, Any]:
+    current_date = date.today().isoformat()
+    date_plus_30_days = (date.today() + timedelta(days=30)).isoformat()
+    with connect_db() as db:
+        regions = db.execute(
+            """SELECT r.code, r.name, r.region_type,
+                COUNT(DISTINCT CASE WHEN ss.active = 1 THEN ss.id END) AS active_sources
+            FROM scheme_regions r
+            LEFT JOIN scheme_sources ss ON ss.region_code = r.code
+            WHERE r.active = 1
+            GROUP BY r.code, r.name, r.region_type
+            ORDER BY r.region_type, r.name"""
+        ).fetchall()
+        published_schemes = db.execute(
+            "SELECT region_code, states FROM schemes WHERE status = 'published'"
+        ).fetchall()
+        alerts = db.execute(
+            """SELECT id, name, application_status, application_deadline, deadline,
+            scheme_valid_until, lifecycle_status
+            FROM schemes WHERE status = 'published' AND (
+                (COALESCE(application_deadline, deadline) IS NOT NULL
+                    AND COALESCE(application_deadline, deadline) < ?
+                    AND application_status <> 'closed')
+                OR (scheme_valid_until IS NOT NULL AND scheme_valid_until < ?)
+                OR (COALESCE(application_deadline, deadline) >= ?
+                    AND COALESCE(application_deadline, deadline) <= ?)
+            ) ORDER BY COALESCE(application_deadline, deadline), scheme_valid_until, name""",
+            (current_date, current_date, current_date, date_plus_30_days),
+        ).fetchall()
+        pending_lifecycle = db.execute(
+            """SELECT id, title, source_url, scheme_id, extracted_data, evidence,
+            first_discovered_at
+            FROM scheme_discovery_candidates
+            WHERE status = 'pending' AND candidate_type = 'lifecycle_alert'
+            ORDER BY first_discovered_at DESC LIMIT 50"""
+        ).fetchall()
+    region_items = []
+    for row in regions:
+        region = dict(row)
+        region_name = region["name"]
+        region["published_schemes"] = 0
+        for scheme in published_schemes:
+            try:
+                state_names = json.loads(scheme["states"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                state_names = []
+            if (
+                scheme["region_code"] == region["code"]
+                or any(
+                    normalized_state_name(str(name)) == normalized_state_name(region_name)
+                    for name in state_names
+                )
+            ):
+                region["published_schemes"] += 1
+        region_items.append(region)
+    lifecycle_alerts = []
+    for row in alerts:
+        item = dict(row)
+        deadline = item.get("application_deadline") or item.get("deadline")
+        if item.get("scheme_valid_until") and item["scheme_valid_until"] < current_date:
+            item["alert_type"] = "scheme_validity_expired"
+        elif deadline and deadline < current_date:
+            item["alert_type"] = "application_window_overdue"
+        else:
+            item["alert_type"] = "application_deadline_approaching"
+        lifecycle_alerts.append(item)
+    verification_alerts = []
+    for row in pending_lifecycle:
+        item = dict(row)
+        for field in ("extracted_data", "evidence"):
+            try:
+                item[field] = json.loads(item.get(field) or "{}")
+            except (TypeError, json.JSONDecodeError):
+                item[field] = {}
+        verification_alerts.append(item)
+    return {
+        "regions": region_items,
+        "regional_coverage": {
+            "states_and_uts": len(region_items),
+            "active_sources": sum(row["active_sources"] for row in region_items),
+            "published_regional_schemes": sum(row["published_schemes"] for row in region_items),
+        },
+        "lifecycle_alerts": lifecycle_alerts,
+        "verification_alerts": verification_alerts,
+    }
+
+
+@app.post("/api/v1/admin/scheme-discovery-candidates/{candidate_id}/review")
+def review_discovery_candidate(
+    candidate_id: str,
+    payload: SchemeDiscoveryReviewInput,
+    user: Any = Depends(admin_user),
+) -> dict[str, Any]:
+    from backend.scheme_source_monitor import _EXTRACTION_TO_SCHEME_FIELD, _validate_source_url
+
+    before_data: dict[str, Any] = {}
+    after_data: dict[str, Any] = {}
+    applied_scheme_id: str | None = None
+    with connect_db() as db:
+        candidate_row = db.execute(
+            "SELECT * FROM scheme_discovery_candidates WHERE id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if not candidate_row:
+            raise HTTPException(status_code=404, detail="Discovery candidate not found")
+        candidate = dict(candidate_row)
+        if candidate["status"] != "pending":
+            raise HTTPException(status_code=409, detail="Discovery candidate has already been reviewed")
+        try:
+            extracted = json.loads(candidate["extracted_data"] or "{}")
+            evidence = json.loads(candidate["evidence"] or "{}")
+            changed_fields = json.loads(candidate["changed_fields"] or "[]")
+        except (TypeError, json.JSONDecodeError) as error:
+            raise HTTPException(status_code=500, detail="Candidate data could not be decoded") from error
+
+        before_data = {
+            "candidate_type": candidate["candidate_type"],
+            "status": candidate["status"],
+            "scheme_id": candidate["scheme_id"],
+            "extracted_data": extracted,
+        }
+        if payload.action == "reject":
+            db.execute(
+                """UPDATE scheme_discovery_candidates SET status = 'rejected',
+                reviewed_by = ?, reviewed_at = ?, review_notes = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'pending'""",
+                (user["id"], datetime.now(timezone.utc).isoformat(), payload.notes, candidate_id),
+            )
+            db.execute(
+                """INSERT INTO scheme_approval_history
+                (candidate_id, scheme_id, actor_user_id, action, notes, before_data, after_data)
+                VALUES (?, ?, ?, 'reject_candidate', ?, ?, ?)""",
+                (
+                    candidate_id,
+                    candidate["scheme_id"],
+                    user["id"],
+                    payload.notes,
+                    json.dumps(before_data, ensure_ascii=False),
+                    json.dumps({"status": "rejected"}, ensure_ascii=False),
+                ),
+            )
+            db.execute(
+                """UPDATE scheme_change_logs SET decision = 'rejected',
+                decided_by = ?, decided_at = ? WHERE candidate_id = ? AND decision = 'pending'""",
+                (user["id"], datetime.now(timezone.utc).isoformat(), candidate_id),
+            )
+            after_data = {"status": "rejected"}
+        elif candidate["candidate_type"] == "new_scheme":
+            if not payload.scheme:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Complete the official scheme details in the review form before approval.",
+                )
+            allowed_urls = {
+                candidate["source_url"],
+                extracted.get("application_url"),
+            }
+            if payload.scheme.source_url not in allowed_urls:
+                raise HTTPException(
+                    status_code=422,
+                    detail="The scheme application URL must match the discovered official source or its extracted application link.",
+                )
+            try:
+                _validate_source_url(payload.scheme.source_url)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            prepared_scheme = validate_scheme_input(payload.scheme)
+            scheme_id = re.sub(
+                r"[^a-z0-9]+", "-", payload.scheme.name.lower()
+            ).strip("-")[:65]
+            if not scheme_id:
+                raise HTTPException(status_code=422, detail="Scheme name must contain letters or numbers")
+            if db.execute("SELECT id FROM schemes WHERE id = ?", (scheme_id,)).fetchone():
+                scheme_id = f"{scheme_id}-{candidate_id[:6]}"
+            try:
+                insert_scheme_record(db, scheme_id, prepared_scheme, "web_scrape")
+            except INTEGRITY_ERRORS as error:
+                raise HTTPException(status_code=409, detail="A scheme with this name already exists") from error
+            today = date.today().isoformat()
+            app_deadline = prepared_scheme.get("application_deadline") or prepared_scheme.get("deadline")
+            app_status = (
+                "closed"
+                if app_deadline and app_deadline < today
+                else prepared_scheme.get("application_status", "not_stated")
+            )
+            db.execute(
+                """UPDATE schemes SET status = 'published', lifecycle_status = ?,
+                application_status = ?, approved_by = ?, approved_at = ?,
+                last_verified_at = ?, approval_notes = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?""",
+                (
+                    "application_closed" if app_status == "closed" else "active",
+                    app_status,
+                    user["id"],
+                    datetime.now(timezone.utc).isoformat(),
+                    today,
+                    payload.notes,
+                    scheme_id,
+                ),
+            )
+            scheme_row = db.execute(
+                "SELECT * FROM schemes WHERE id = ?",
+                (scheme_id,),
+            ).fetchone()
+            approved_scheme = scheme_dict(scheme_row)
+            db.execute(
+                """INSERT INTO scheme_versions
+                (scheme_id, version_number, scheme_data, source_id, source_url, approved_by)
+                VALUES (?, 1, ?, ?, ?, ?)""",
+                (
+                    scheme_id,
+                    json.dumps(approved_scheme, ensure_ascii=False, default=str),
+                    candidate["source_id"],
+                    candidate["source_url"],
+                    user["id"],
+                ),
+            )
+            db.execute(
+                """UPDATE scheme_discovery_candidates SET status = 'approved',
+                scheme_id = ?, reviewed_by = ?, reviewed_at = ?, review_notes = ?,
+                updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'""",
+                (
+                    scheme_id,
+                    user["id"],
+                    datetime.now(timezone.utc).isoformat(),
+                    payload.notes,
+                    candidate_id,
+                ),
+            )
+            after_data = {"status": "published", "scheme": approved_scheme}
+            applied_scheme_id = scheme_id
+        elif candidate["candidate_type"] == "scheme_update":
+            scheme_row = db.execute(
+                "SELECT * FROM schemes WHERE id = ? AND status = 'published'",
+                (candidate["scheme_id"],),
+            ).fetchone()
+            if not scheme_row:
+                raise HTTPException(status_code=409, detail="The published scheme for this update no longer exists")
+            current_scheme = scheme_dict(scheme_row)
+            before_data = current_scheme
+            updates: dict[str, Any] = {}
+            for extraction_field, scheme_field in _EXTRACTION_TO_SCHEME_FIELD.items():
+                if scheme_field not in changed_fields:
+                    continue
+                value = extracted.get(extraction_field)
+                if value in (None, "", []):
+                    continue
+                if extraction_field == "application_url":
+                    try:
+                        _validate_source_url(value)
+                    except ValueError as error:
+                        raise HTTPException(status_code=422, detail=str(error)) from error
+                if scheme_field in {
+                    "states", "districts", "beneficiary_categories",
+                    "occupation_restrictions", "documents", "genders",
+                }:
+                    if scheme_field == "genders":
+                        value = [item.lower() for item in value]
+                    updates[scheme_field] = json.dumps(value, ensure_ascii=False)
+                else:
+                    updates[scheme_field] = value
+            date_columns = {
+                "application_start_date", "application_deadline", "scheme_valid_from",
+                "scheme_valid_until", "source_publication_date",
+            }
+            for field in date_columns.intersection(updates):
+                try:
+                    date.fromisoformat(updates[field])
+                except (TypeError, ValueError) as error:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Extracted {field} is not a valid calendar date.",
+                    ) from error
+            merged = {**current_scheme, **updates}
+            if (
+                merged.get("min_age") is not None
+                and merged.get("max_age") is not None
+                and merged["min_age"] > merged["max_age"]
+            ):
+                raise HTTPException(status_code=422, detail="Extracted age limits conflict")
+            if (
+                merged.get("min_income") is not None
+                and merged.get("max_income") is not None
+                and merged["min_income"] > merged["max_income"]
+            ):
+                raise HTTPException(status_code=422, detail="Extracted income limits conflict")
+            if updates:
+                db.execute(
+                    f"""UPDATE schemes SET {', '.join(f'{field} = ?' for field in updates)},
+                    last_verified_at = ?, approved_by = ?, approved_at = ?,
+                    updated_at = CURRENT_TIMESTAMP WHERE id = ?""",
+                    tuple(updates.values())
+                    + (
+                        date.today().isoformat(),
+                        user["id"],
+                        datetime.now(timezone.utc).isoformat(),
+                        candidate["scheme_id"],
+                    ),
+                )
+            updated_row = db.execute(
+                "SELECT * FROM schemes WHERE id = ?",
+                (candidate["scheme_id"],),
+            ).fetchone()
+            after_data = scheme_dict(updated_row)
+            version_number = db.execute(
+                "SELECT COALESCE(MAX(version_number), 0) + 1 AS next_version FROM scheme_versions WHERE scheme_id = ?",
+                (candidate["scheme_id"],),
+            ).fetchone()["next_version"]
+            db.execute(
+                """INSERT INTO scheme_versions
+                (scheme_id, version_number, scheme_data, source_id, source_url, approved_by)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    candidate["scheme_id"],
+                    version_number,
+                    json.dumps(after_data, ensure_ascii=False, default=str),
+                    candidate["source_id"],
+                    candidate["source_url"],
+                    user["id"],
+                ),
+            )
+            db.execute(
+                """UPDATE scheme_change_logs SET decision = 'approved',
+                decided_by = ?, decided_at = ? WHERE candidate_id = ? AND decision = 'pending'""",
+                (user["id"], datetime.now(timezone.utc).isoformat(), candidate_id),
+            )
+            db.execute(
+                """UPDATE scheme_discovery_candidates SET status = 'approved',
+                reviewed_by = ?, reviewed_at = ?, review_notes = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'pending'""",
+                (user["id"], datetime.now(timezone.utc).isoformat(), payload.notes, candidate_id),
+            )
+            applied_scheme_id = candidate["scheme_id"]
+        elif candidate["candidate_type"] == "lifecycle_alert":
+            scheme_row = db.execute(
+                "SELECT * FROM schemes WHERE id = ?",
+                (candidate["scheme_id"],),
+            ).fetchone()
+            if not scheme_row:
+                raise HTTPException(status_code=409, detail="The scheme for this lifecycle alert no longer exists")
+            event = extracted.get("lifecycle_event")
+            lifecycle_updates = {
+                "discontinued": ("inactive", "discontinued", scheme_row["application_status"]),
+                "reopened": ("published", "active", "open"),
+                "application_opened": (scheme_row["status"], "active", "open"),
+                "application_closed": (scheme_row["status"], "application_closed", "closed"),
+            }
+            if event not in lifecycle_updates:
+                raise HTTPException(status_code=409, detail="Candidate contains no verifiable lifecycle event")
+            status, lifecycle_status, application_status = lifecycle_updates[event]
+            db.execute(
+                """UPDATE schemes SET status = ?, lifecycle_status = ?,
+                application_status = ?, approved_by = ?, approved_at = ?,
+                approval_notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?""",
+                (
+                    status,
+                    lifecycle_status,
+                    application_status,
+                    user["id"],
+                    datetime.now(timezone.utc).isoformat(),
+                    payload.notes,
+                    candidate["scheme_id"],
+                ),
+            )
+            after_data = scheme_dict(
+                db.execute("SELECT * FROM schemes WHERE id = ?", (candidate["scheme_id"],)).fetchone()
+            )
+            db.execute(
+                """UPDATE scheme_discovery_candidates SET status = 'approved',
+                reviewed_by = ?, reviewed_at = ?, review_notes = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'pending'""",
+                (user["id"], datetime.now(timezone.utc).isoformat(), payload.notes, candidate_id),
+            )
+            db.execute(
+                """UPDATE scheme_change_logs SET decision = 'approved',
+                decided_by = ?, decided_at = ? WHERE candidate_id = ? AND decision = 'pending'""",
+                (user["id"], datetime.now(timezone.utc).isoformat(), candidate_id),
+            )
+            applied_scheme_id = candidate["scheme_id"]
+        else:
+            raise HTTPException(status_code=409, detail="Unsupported discovery candidate type")
+
+        db.execute(
+            """INSERT INTO scheme_approval_history
+            (candidate_id, scheme_id, actor_user_id, action, notes, before_data, after_data)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                candidate_id,
+                applied_scheme_id or candidate["scheme_id"],
+                user["id"],
+                f"{payload.action}_candidate",
+                payload.notes,
+                json.dumps(before_data, ensure_ascii=False, default=str),
+                json.dumps(after_data, ensure_ascii=False, default=str),
+            ),
+        )
+
+    record_audit(
+        user["id"],
+        f"{payload.action}_candidate",
+        "scheme_discovery_candidate",
+        candidate_id,
+        before_data,
+        after_data,
+    )
+    _scheme_cache.clear()
+    return {
+        "candidate_id": candidate_id,
+        "status": "approved" if payload.action == "approve" else "rejected",
+        "scheme_id": applied_scheme_id or candidate["scheme_id"],
+        "scheme": after_data if payload.action == "approve" else None,
+    }
+
+
+@app.post("/api/v1/admin/scheme-sources", status_code=201)
+def create_scheme_source(
+    payload: SchemeSourceInput,
+    user: Any = Depends(admin_user),
+) -> dict[str, Any]:
+    from backend.scheme_source_monitor import DuplicateSourceError, add_registered_source
+
+    try:
+        source = add_registered_source(payload.model_dump())
+    except DuplicateSourceError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except INTEGRITY_ERRORS as error:
+        raise HTTPException(status_code=409, detail="This source URL is already registered") from error
+    record_audit(user["id"], "create", "scheme_source", source["id"], {}, source)
+    return source
+
+
+@app.put("/api/v1/admin/scheme-sources/{source_id}")
+def replace_scheme_source(
+    source_id: str,
+    payload: SchemeSourceInput,
+    user: Any = Depends(admin_user),
+) -> dict[str, Any]:
+    from backend.scheme_source_monitor import (
+        DuplicateSourceError,
+        get_registered_sources,
+        update_registered_source,
+    )
+
+    before = next(
+        (item for item in get_registered_sources()["items"] if item["id"] == source_id),
+        None,
+    )
+    if not before:
+        raise HTTPException(status_code=404, detail="Source not found")
+    try:
+        source = update_registered_source(source_id, payload.model_dump())
+    except DuplicateSourceError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except INTEGRITY_ERRORS as error:
+        raise HTTPException(status_code=409, detail="This source URL is already registered") from error
+    record_audit(user["id"], "update", "scheme_source", source_id, before, source)
+    return source
+
+
+@app.delete("/api/v1/admin/scheme-sources/{source_id}")
+def disable_scheme_source(source_id: str, user: Any = Depends(admin_user)) -> dict[str, str]:
+    from backend.scheme_source_monitor import deactivate_registered_source, get_registered_sources
+
+    before = next(
+        (item for item in get_registered_sources()["items"] if item["id"] == source_id),
+        None,
+    )
+    if not before or not deactivate_registered_source(source_id):
+        raise HTTPException(status_code=404, detail="Active source not found")
+    record_audit(
+        user["id"],
+        "deactivate",
+        "scheme_source",
+        source_id,
+        before,
+        {**before, "active": False},
+    )
+    return {"status": "inactive", "message": "Source monitoring disabled; scan history was retained."}
+
+
 @app.post("/api/v1/admin/schemes/check-sources")
 def run_scheme_source_checks(user: Any = Depends(admin_user)) -> dict[str, Any]:
-    from backend.scheme_source_monitor import SourceCheckBusy, check_sources
+    from backend.scheme_source_monitor import (
+        SourceCheckBusy,
+        check_sources,
+        scan_registered_sources,
+    )
 
     try:
         result = check_sources()
+        registry_scan = scan_registered_sources(force=True)
     except SourceCheckBusy as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     record_audit(
@@ -1616,71 +2826,18 @@ def run_scheme_source_checks(user: Any = Depends(admin_user)) -> dict[str, Any]:
         "scheme_sources",
         "all",
         {},
-        {"checked": result["checked"], "changed": result["changed"], "errors": result["errors"]},
-    )
-    return result
-
-
-@app.get("/api/v1/admin/schemes/discovery-feeds")
-def list_scheme_discovery_feeds(user: Any = Depends(admin_user)) -> dict[str, Any]:
-    from backend.scheme_feed_discovery import list_discovery_feeds
-
-    return list_discovery_feeds()
-
-
-@app.post("/api/v1/admin/schemes/discovery-feeds", status_code=201)
-def create_scheme_discovery_feed(
-    payload: SchemeDiscoveryFeedInput,
-    user: Any = Depends(admin_user),
-) -> dict[str, Any]:
-    from backend.scheme_feed_discovery import add_discovery_feed
-
-    try:
-        feed = add_discovery_feed(payload.name, payload.feed_url)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    except INTEGRITY_ERRORS as error:
-        raise HTTPException(status_code=409, detail="This official feed is already configured") from error
-    record_audit(user["id"], "create", "scheme_discovery_feed", feed["id"], {}, feed)
-    return feed
-
-
-@app.delete("/api/v1/admin/schemes/discovery-feeds/{feed_id}")
-def delete_scheme_discovery_feed(
-    feed_id: str,
-    user: Any = Depends(admin_user),
-) -> dict[str, str]:
-    from backend.scheme_feed_discovery import remove_discovery_feed
-
-    if not remove_discovery_feed(feed_id):
-        raise HTTPException(status_code=404, detail="Official feed not found")
-    record_audit(user["id"], "delete", "scheme_discovery_feed", feed_id, {}, {})
-    return {"status": "deleted", "message": "Official feed removed. Existing draft candidates were kept."}
-
-
-@app.post("/api/v1/admin/schemes/discover-from-feeds")
-def run_scheme_discovery(user: Any = Depends(admin_user)) -> dict[str, Any]:
-    from backend.scheme_feed_discovery import scan_discovery_feeds
-
-    try:
-        result = scan_discovery_feeds()
-    except RuntimeError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    record_audit(
-        user["id"],
-        "discover",
-        "scheme_discovery_feeds",
-        "all",
-        {},
         {
-            "feeds_checked": result["feeds_checked"],
-            "matched": result["matched"],
-            "imported": result["imported"],
-            "skipped": result["skipped"],
+            "checked": result["checked"],
+            "changed": result["changed"],
             "errors": result["errors"],
+            "registry_scan": {
+                "checked": registry_scan["checked"],
+                "candidates": registry_scan["candidates"],
+                "errors": registry_scan["errors"],
+            },
         },
     )
-    return result
+    return {**result, "registry_scan": registry_scan}
 
 
 @app.get("/api/v1/admin/audit-logs")
@@ -1801,8 +2958,13 @@ def replace_scheme(
 ) -> dict[str, Any]:
     scheme = validate_scheme_input(payload)
     columns = [
-        "name", "department", "category", "summary", "benefit", "max_income",
-        "min_age", "max_age", "states", "categories", "genders", "documents",
+        "name", "department", "category", "summary", "benefit", "min_income",
+        "max_income", "min_age", "max_age", "states", "districts", "categories",
+        "genders", "documents", "government_level", "applicability_scope",
+        "region_code", "objectives", "eligibility_criteria", "beneficiary_categories",
+        "occupation_restrictions", "application_procedure", "application_start_date",
+        "application_deadline", "scheme_valid_from", "scheme_valid_until",
+        "source_publication_date", "last_updated_at",
         "deadline", "featured", "source_url", "application_status",
         "window_notes", "eligibility_notes", "is_sample_data",
     ]
@@ -1836,33 +2998,33 @@ def review_scheme(scheme_id: str, payload: ReviewInput, user: Any = Depends(admi
         before = scheme_dict(existing)
         status_map = {"approve": "published", "reject": "rejected", "publish": "published", "deactivate": "inactive"}
         next_status = status_map[payload.action]
-        if next_status == "published" and existing["catalog_source"] == "official_feed":
-            documents = json.loads(existing["documents"] or "[]")
-            incomplete = (
-                existing["department"] == "Verify department on official source"
-                or existing["benefit"] == "Verify benefit on official source"
-                or any(document == "Verify required documents on official source" for document in documents)
-                or "eligibility criteria were not extracted" in existing["eligibility_notes"].lower()
-            )
-            if incomplete:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Complete and verify the department, benefit, eligibility notes, and document checklist before publishing this feed candidate.",
-                )
         verified_at = (
             datetime.now(timezone.utc).date().isoformat()
             if next_status == "published"
             else existing["last_verified_at"]
         )
+        application_deadline = existing["application_deadline"] or existing["deadline"]
+        lifecycle_status = (
+            "application_closed"
+            if next_status == "published"
+            and application_deadline
+            and application_deadline < date.today().isoformat()
+            else (
+                "active" if next_status == "published"
+                else "archived" if next_status == "inactive"
+                else "rejected"
+            )
+        )
         db.execute(
             """UPDATE schemes SET status = ?, approval_notes = ?, approved_by = ?, approved_at = ?,
-            last_verified_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?""",
+            last_verified_at = ?, lifecycle_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?""",
             (
                 next_status,
                 payload.notes,
                 user["id"],
                 datetime.now(timezone.utc).isoformat(),
                 verified_at,
+                lifecycle_status,
                 scheme_id,
             ),
         )
@@ -1873,6 +3035,41 @@ def review_scheme(scheme_id: str, payload: ReviewInput, user: Any = Depends(admi
             )
         row = db.execute("SELECT * FROM schemes WHERE id = ?", (scheme_id,)).fetchone()
         result = scheme_dict(row)
+        if next_status == "published":
+            next_version = db.execute(
+                "SELECT COALESCE(MAX(version_number), 0) + 1 AS next_version FROM scheme_versions WHERE scheme_id = ?",
+                (scheme_id,),
+            ).fetchone()["next_version"]
+            source_record = db.execute(
+                "SELECT id FROM scheme_sources WHERE source_url = ?",
+                (result["source_url"],),
+            ).fetchone()
+            db.execute(
+                """INSERT INTO scheme_versions
+                (scheme_id, version_number, scheme_data, source_id, source_url, approved_by)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    scheme_id,
+                    next_version,
+                    json.dumps(result, ensure_ascii=False, default=str),
+                    source_record["id"] if source_record else None,
+                    result["source_url"],
+                    user["id"],
+                ),
+            )
+        db.execute(
+            """INSERT INTO scheme_approval_history
+            (scheme_id, actor_user_id, action, notes, before_data, after_data)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                scheme_id,
+                user["id"],
+                payload.action,
+                payload.notes,
+                json.dumps(before, ensure_ascii=False, default=str),
+                json.dumps(result, ensure_ascii=False, default=str),
+            ),
+        )
     record_audit(user["id"], payload.action, "scheme", scheme_id, before, result)
     _scheme_cache.clear()
     return result
@@ -1927,7 +3124,12 @@ def list_schemes(
 ) -> dict[str, Any]:
     with connect_db() as db:
         profile = require_complete_profile(user["id"], db)
-    cache_key = f"{q.lower()}|{category.lower()}|{page}|{page_size}|{sort}|{user['role']}"
+    state = (profile.get("state") or "").strip()
+    district = (profile.get("district") or "").strip()
+    cache_key = (
+        f"{q.lower()}|{category.lower()}|{state.casefold()}|{district.casefold()}|"
+        f"{page}|{page_size}|{sort}|{user['role']}"
+    )
     now = time.monotonic()
     cached = _scheme_cache.get(cache_key)
     if cached and cached[0] > now:
@@ -1943,6 +3145,19 @@ def list_schemes(
         if category:
             conditions.append("LOWER(category) = LOWER(?)")
             params.append(category)
+        if state:
+            state_names = [state.casefold()]
+            if normalized_state_name(state) == "punjab":
+                state_names.append("pb")
+            escaped_states = []
+            for state_name in state_names:
+                escaped_state = state_name.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                escaped_states.append(f'%"{escaped_state}"%')
+            state_conditions = " OR ".join("LOWER(states) LIKE ? ESCAPE '!'" for _ in escaped_states)
+            conditions.append(f"(COALESCE(states, '[]') IN ('[]', '') OR {state_conditions})")
+            params.extend(escaped_states)
+        else:
+            conditions.append("COALESCE(states, '[]') IN ('[]', '')")
         where = f" WHERE {' AND '.join(conditions)}"
         with connect_db() as db:
             records = db.execute(
@@ -1953,6 +3168,8 @@ def list_schemes(
         _scheme_cache[cache_key] = (now + SCHEME_CACHE_TTL, rows)
     enriched = []
     for scheme in rows:
+        if not scheme_available_in_state(scheme, state, district):
+            continue
         enriched.append(assessed_scheme(scheme, profile))
     total = len(enriched)
     start = (page - 1) * page_size
@@ -1969,6 +3186,8 @@ def get_scheme(scheme_id: str, user: Any = Depends(current_user)) -> dict[str, A
             raise HTTPException(status_code=404, detail="Scheme not found")
         scheme = scheme_dict(row)
         profile = profile_for(user["id"], db)
+        if not scheme_available_in_state(scheme, profile.get("state"), profile.get("district")):
+            raise HTTPException(status_code=404, detail="Scheme not found")
         return assessed_scheme(scheme, profile)
 
 
@@ -1976,7 +3195,16 @@ def get_scheme(scheme_id: str, user: Any = Depends(current_user)) -> dict[str, A
 def eligibility(user: Any = Depends(current_user)) -> dict[str, Any]:
     with connect_db() as db:
         profile = require_complete_profile(user["id"], db)
-        schemes = [scheme_dict(row) for row in db.execute("SELECT * FROM schemes WHERE status = 'published' ORDER BY featured DESC, name").fetchall()]
+        schemes = [
+            scheme_dict(row)
+            for row in db.execute("SELECT * FROM schemes WHERE status = 'published' ORDER BY featured DESC, name").fetchall()
+        ]
+        schemes = [
+            scheme for scheme in schemes
+            if scheme_available_in_state(
+                scheme, profile.get("state"), profile.get("district")
+            )
+        ]
         matches = []
         for scheme in schemes:
             matches.append(assessed_scheme(scheme, profile))
@@ -2015,6 +3243,12 @@ def assistant_chat(payload: AssistantInput, user: Any = Depends(current_user)) -
             for row in db.execute(
                 "SELECT * FROM schemes WHERE status = 'published' ORDER BY featured DESC, name LIMIT 30"
             ).fetchall()
+        ]
+        schemes = [
+            scheme for scheme in schemes
+            if scheme_available_in_state(
+                scheme, profile.get("state"), profile.get("district")
+            )
         ]
     context = {
         "account_name": account["full_name"],
@@ -2157,3 +3391,26 @@ async def transcribe_voice(
         _logger.warning("Sarvam voice transcription failed: %s", error)
         raise HTTPException(status_code=502, detail=str(error)) from error
     return {"transcript": transcript}
+
+
+@app.api_route(
+    "/{frontend_path:path}",
+    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    include_in_schema=False,
+)
+def serve_frontend(frontend_path: str, request: Request) -> FileResponse:
+    if frontend_path == "api" or frontend_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not found")
+    if request.method not in {"GET", "HEAD"}:
+        raise HTTPException(status_code=404, detail="Not found")
+
+    index_file = FRONTEND_DIST / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=404, detail="Frontend build is not available")
+
+    requested_file = (FRONTEND_DIST / frontend_path).resolve() if frontend_path else index_file
+    if FRONTEND_DIST not in requested_file.parents and requested_file != FRONTEND_DIST:
+        raise HTTPException(status_code=404, detail="Not found")
+    if requested_file.is_file():
+        return FileResponse(requested_file)
+    return FileResponse(index_file)

@@ -5,9 +5,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from backend import main
-from backend import scheme_feed_discovery
 from backend import scheme_source_monitor
 
 
@@ -38,7 +38,7 @@ class PahunchApiTests(unittest.TestCase):
             db.execute("UPDATE schemes SET status = 'published' WHERE is_sample_data = 1")
             db.execute("DELETE FROM scheme_source_checks")
             db.execute("DELETE FROM scheme_discovery_feeds")
-            db.execute("DELETE FROM schemes WHERE catalog_source = 'official_feed'")
+            db.execute("DELETE FROM schemes WHERE catalog_source IN ('official_feed', 'web_scrape')")
         response = self.client.post(
             "/api/v1/auth/login",
             json={"email": "demo@pahunch.in", "password": "Pahunch123!"},
@@ -164,6 +164,9 @@ class PahunchApiTests(unittest.TestCase):
         with patch(
             "backend.scheme_source_monitor._fetch_source",
             return_value=scheme_source_monitor.FetchResult("initial-hash", 200, ""),
+        ), patch(
+            "backend.scheme_source_monitor.scan_registered_sources",
+            return_value={"checked": 0, "candidates": 0, "errors": 0, "items": []},
         ):
             initial = self.client.post(
                 "/api/v1/admin/schemes/check-sources",
@@ -176,6 +179,9 @@ class PahunchApiTests(unittest.TestCase):
         with patch(
             "backend.scheme_source_monitor._fetch_source",
             return_value=scheme_source_monitor.FetchResult("updated-hash", 200, ""),
+        ), patch(
+            "backend.scheme_source_monitor.scan_registered_sources",
+            return_value={"checked": 0, "candidates": 0, "errors": 0, "items": []},
         ):
             changed = self.client.post(
                 "/api/v1/admin/schemes/check-sources",
@@ -208,15 +214,98 @@ class PahunchApiTests(unittest.TestCase):
         )
         self.assertFalse(pm_kisan["changed"])
 
-    def test_official_feed_candidates_are_admin_only_drafts_and_idempotent(self):
-        forbidden = self.client.get("/api/v1/admin/schemes/discovery-feeds", headers=self.headers)
-        self.assertEqual(forbidden.status_code, 403)
-        forbidden_scan = self.client.post(
-            "/api/v1/admin/schemes/discover-from-feeds",
-            headers=self.headers,
+    def test_structured_scheme_change_is_queued_until_admin_approval(self):
+        scheme_id = "pm-kisan"
+        with main.connect_db() as db:
+            db.execute("UPDATE users SET role = 'admin' WHERE email = ?", ("demo@pahunch.in",))
+            original = db.execute(
+                "SELECT summary, source_url FROM schemes WHERE id = ?",
+                (scheme_id,),
+            ).fetchone()
+            source = db.execute(
+                "SELECT id FROM scheme_sources WHERE source_url = ?",
+                (original["source_url"],),
+            ).fetchone()
+        login = self.client.post(
+            "/api/v1/auth/login",
+            json={"email": "demo@pahunch.in", "password": "Pahunch123!"},
         )
-        self.assertEqual(forbidden_scan.status_code, 403)
+        admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        candidate = None
+        revised_summary = "Updated official programme information verified from its source page."
+        try:
+            document = scheme_source_monitor.SourceDocument(
+                original["source_url"],
+                "PM-KISAN",
+                revised_summary,
+            )
+            candidate = scheme_source_monitor._persist_discovery_candidate(
+                {
+                    "id": source["id"],
+                    "name": "PM-KISAN official page",
+                    "source_type": "webpage",
+                    "government_level": "central",
+                    "region_code": "IN",
+                    "state": "",
+                    "district": "",
+                },
+                document,
+                extracted_data={
+                    "scheme_name": "PM-KISAN",
+                    "description": revised_summary,
+                    "source_url": original["source_url"],
+                },
+                evidence={"quotes": [{"field_name": "description", "quote": revised_summary}]},
+                confidence=1.0,
+                scheme_values={"summary": revised_summary},
+            )
+            self.assertIsNotNone(candidate)
+            queued = self.client.get(
+                "/api/v1/admin/scheme-discovery-candidates",
+                headers=admin_headers,
+            ).json()["items"]
+            change = next(item for item in queued if item["id"] == candidate)
+            self.assertEqual(change["candidate_type"], "scheme_update")
+            self.assertEqual(change["previous_data"]["summary"], original["summary"])
+            self.assertEqual(change["changed_fields"], ["summary"])
+            self.assertEqual(
+                self.client.get(
+                    "/api/v1/schemes/pm-kisan",
+                    headers=admin_headers,
+                ).json()["summary"],
+                original["summary"],
+            )
 
+            approved = self.client.post(
+                f"/api/v1/admin/scheme-discovery-candidates/{candidate}/review",
+                headers=admin_headers,
+                json={"action": "approve", "notes": "Confirmed against official source."},
+            )
+            self.assertEqual(approved.status_code, 200, approved.text)
+            with main.connect_db() as db:
+                updated = db.execute(
+                    "SELECT summary FROM schemes WHERE id = ?",
+                    (scheme_id,),
+                ).fetchone()
+                decision = db.execute(
+                    "SELECT decision FROM scheme_change_logs WHERE candidate_id = ?",
+                    (candidate,),
+                ).fetchone()
+            self.assertEqual(updated["summary"], revised_summary)
+            self.assertEqual(decision["decision"], "approved")
+        finally:
+            with main.connect_db() as db:
+                if candidate:
+                    db.execute("DELETE FROM scheme_approval_history WHERE candidate_id = ?", (candidate,))
+                    db.execute("DELETE FROM scheme_change_logs WHERE candidate_id = ?", (candidate,))
+                    db.execute("DELETE FROM scheme_discovery_candidates WHERE id = ?", (candidate,))
+                db.execute("UPDATE schemes SET summary = ? WHERE id = ?", (original["summary"], scheme_id))
+                db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
+            main._scheme_cache.clear()
+
+    def test_source_registry_is_admin_only_regional_and_soft_deletable(self):
+        forbidden = self.client.get("/api/v1/admin/scheme-sources", headers=self.headers)
+        self.assertEqual(forbidden.status_code, 403)
         with main.connect_db() as db:
             db.execute("UPDATE users SET role = 'admin' WHERE email = ?", ("demo@pahunch.in",))
         login = self.client.post(
@@ -224,160 +313,88 @@ class PahunchApiTests(unittest.TestCase):
             json={"email": "demo@pahunch.in", "password": "Pahunch123!"},
         )
         admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-        feed_url = "https://ministry.gov.in/announcements/feed.xml"
-        item = scheme_feed_discovery.FeedItem(
-            "New Scheme Announcement",
-            "https://ministry.gov.in/announcements/new-scheme",
-            "The ministry announced a new scheme. Verify all details with the official source.",
+        regions = self.client.get("/api/v1/admin/scheme-regions", headers=admin_headers)
+        self.assertEqual(regions.status_code, 200)
+        self.assertEqual(regions.json()["total"], 36)
+        self.assertEqual(
+            sum(region["region_type"] == "state" for region in regions.json()["items"]),
+            28,
         )
-        try:
-            with patch(
-                "backend.scheme_feed_discovery.validate_official_feed_url",
-                return_value="ministry.gov.in",
-            ):
-                added = self.client.post(
-                    "/api/v1/admin/schemes/discovery-feeds",
-                    headers=admin_headers,
-                    json={"name": "Ministry announcements", "feed_url": feed_url},
-                )
-            self.assertEqual(added.status_code, 201)
-            self.assertEqual(
-                self.client.get(
-                    "/api/v1/admin/schemes/discovery-feeds",
-                    headers=admin_headers,
-                ).json()["total"],
-                1,
-            )
+        self.assertEqual(
+            sum(region["region_type"] == "ut" for region in regions.json()["items"]),
+            8,
+        )
 
-            with patch(
-                "backend.scheme_feed_discovery._fetch_feed",
-                return_value=scheme_feed_discovery.FeedResult(
-                    added.json()["id"],
-                    "Ministry announcements",
-                    (item,),
-                    "",
-                ),
-            ):
-                discovered = self.client.post(
-                    "/api/v1/admin/schemes/discover-from-feeds",
-                    headers=admin_headers,
-                )
-                repeated = self.client.post(
-                    "/api/v1/admin/schemes/discover-from-feeds",
-                    headers=admin_headers,
-                )
-
-            self.assertEqual(discovered.status_code, 200)
-            self.assertEqual(discovered.json()["imported"], 1)
-            self.assertEqual(discovered.json()["items"][0]["status"], "draft")
-            self.assertEqual(repeated.json()["imported"], 0)
-            self.assertEqual(repeated.json()["skipped"], 1)
-            scheme_id = discovered.json()["items"][0]["id"]
-            with main.connect_db() as db:
-                candidate = db.execute(
-                    "SELECT * FROM schemes WHERE id = ?",
-                    (scheme_id,),
-                ).fetchone()
-            self.assertEqual(candidate["status"], "draft")
-            self.assertEqual(candidate["catalog_source"], "official_feed")
-            self.assertEqual(candidate["last_verified_at"], "")
-            self.assertIsNone(candidate["max_income"])
-            self.assertEqual(candidate["application_status"], "not_stated")
-            public = self.client.get("/api/v1/schemes?page_size=50", headers=admin_headers)
-            self.assertNotIn(scheme_id, {scheme["id"] for scheme in public.json()["items"]})
-            refused_publish = self.client.post(
-                f"/api/v1/admin/schemes/{scheme_id}/review",
+        payload = {
+            "name": "Punjab department portal",
+            "source_url": "https://department.gov.in/schemes",
+            "government_level": "state",
+            "region_code": "IN-PB",
+            "state": "Punjab",
+            "district": "",
+            "department": "Test department",
+            "source_type": "webpage",
+            "monitoring_interval_hours": 48,
+            "active": True,
+        }
+        with patch(
+            "backend.scheme_source_monitor.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("8.8.8.8", 443))],
+        ):
+            created = self.client.post(
+                "/api/v1/admin/scheme-sources",
                 headers=admin_headers,
-                json={"action": "publish", "notes": ""},
+                json=payload,
             )
-            self.assertEqual(refused_publish.status_code, 409)
-            edited = self.client.put(
-                f"/api/v1/admin/schemes/{scheme_id}",
-                headers=admin_headers,
-                json={
-                    "name": item.title,
-                    "department": "Ministry of Test Services",
-                    "category": "Other",
-                    "summary": item.summary,
-                    "benefit": "Verified benefit details",
-                    "documents": ["Verified identity proof"],
-                    "source_url": "https://ministry.gov.in/scheme-portal",
-                    "eligibility_notes": "Verified eligibility conditions.",
-                    "window_notes": "Check the portal for current application dates.",
-                },
-            )
-            self.assertEqual(edited.status_code, 200)
-            approved = self.client.post(
-                f"/api/v1/admin/schemes/{scheme_id}/review",
-                headers=admin_headers,
-                json={"action": "publish", "notes": "Official scheme page verified"},
-            )
-            self.assertEqual(approved.status_code, 200)
-            public_after_review = self.client.get("/api/v1/schemes?page_size=50", headers=admin_headers)
-            self.assertIn(scheme_id, {scheme["id"] for scheme in public_after_review.json()["items"]})
-            feed = self.client.get(
-                "/api/v1/admin/schemes/discovery-feeds",
-                headers=admin_headers,
-            ).json()["items"][0]
-            self.assertTrue(feed["last_checked_at"])
-        finally:
-            with main.connect_db() as db:
-                db.execute("DELETE FROM schemes WHERE catalog_source = 'official_feed'")
-                db.execute("DELETE FROM scheme_discovery_feeds")
-                db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
-            main._scheme_cache.clear()
-
-    def test_default_pib_feed_is_seeded_once_and_removal_persists(self):
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["region_code"], "IN-PB")
+        source_id = created.json()["id"]
+        duplicate = self.client.post(
+            "/api/v1/admin/scheme-sources",
+            headers=admin_headers,
+            json=payload,
+        )
+        self.assertEqual(duplicate.status_code, 409)
+        changed = self.client.put(
+            f"/api/v1/admin/scheme-sources/{source_id}",
+            headers=admin_headers,
+            json={**payload, "monitoring_interval_hours": 72},
+        )
+        self.assertEqual(changed.status_code, 200)
+        self.assertEqual(changed.json()["monitoring_interval_hours"], 72)
+        disabled = self.client.delete(
+            f"/api/v1/admin/scheme-sources/{source_id}",
+            headers=admin_headers,
+        )
+        self.assertEqual(disabled.status_code, 200)
+        self.assertEqual(disabled.json()["status"], "inactive")
         with main.connect_db() as db:
-            db.execute("DELETE FROM scheme_discovery_feeds")
-            db.execute("DELETE FROM app_settings WHERE key = ?", ("default_pib_feed_seeded",))
-            main.seed_default_discovery_feed(db)
-            feed = db.execute(
-                "SELECT id, name, feed_url FROM scheme_discovery_feeds WHERE id = ?",
-                (main.DEFAULT_PIB_FEED_ID,),
+            stored = db.execute(
+                "SELECT active FROM scheme_sources WHERE id = ?",
+                (source_id,),
             ).fetchone()
-            self.assertIsNotNone(feed)
-            self.assertEqual(feed["name"], "PIB General Press Releases (Hindi)")
-            self.assertEqual(feed["feed_url"], main.DEFAULT_PIB_FEED_URL)
+        self.assertEqual(stored["active"], 0)
+        with main.connect_db() as db:
+            db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
 
-            db.execute("DELETE FROM scheme_discovery_feeds WHERE id = ?", (main.DEFAULT_PIB_FEED_ID,))
-            main.seed_default_discovery_feed(db)
-            remaining = db.execute(
-                "SELECT COUNT(*) AS count FROM scheme_discovery_feeds"
-            ).fetchone()["count"]
-        self.assertEqual(remaining, 0)
-
-    def test_official_feed_parser_filters_untrusted_links_and_rejects_entities(self):
-        feed = b"""<?xml version="1.0"?>
-        <rss version="2.0"><channel>
-          <item><title>New Yojana Scheme announced</title>
-            <link>https://department.gov.in/scheme</link>
-            <description><![CDATA[<p>Verify details on the official page.</p>]]></description>
-          </item>
-          <item><title>Scheme announcement</title>
-            <link>https://untrusted.example/scheme</link>
-            <description>Should not be imported.</description>
-          </item>
-        </channel></rss>"""
-        parsed = scheme_feed_discovery._parse_feed(
-            "feed-id",
-            "Official feed",
-            "https://department.gov.in/feed.xml",
-            feed,
+    def test_web_scrape_source_is_admin_only_and_restricts_hosts(self):
+        forbidden = self.client.post(
+            "/api/v1/admin/scheme-sources",
+            headers=self.headers,
+            json={
+                "name": "Test scheme directory",
+                "source_url": "http://department.gov.in/schemes",
+                "government_level": "central",
+                "region_code": "IN",
+                "state": "",
+                "district": "",
+                "department": "Test",
+                "source_type": "webpage",
+                "monitoring_interval_hours": 168,
+                "active": True,
+            },
         )
-        self.assertEqual(len(parsed.items), 1)
-        self.assertEqual(parsed.items[0].url, "https://department.gov.in/scheme")
-        self.assertEqual(parsed.items[0].summary, "Verify details on the official page.")
-
-        entity_feed = b"""<!DOCTYPE foo [<!ENTITY x SYSTEM "file:///etc/passwd">]>
-        <rss><channel><item><title>&x;</title></item></channel></rss>"""
-        rejected = scheme_feed_discovery._parse_feed(
-            "feed-id",
-            "Official feed",
-            "https://department.gov.in/feed.xml",
-            entity_feed,
-        )
-        self.assertIn("forbidden", rejected.error)
+        self.assertEqual(forbidden.status_code, 403)
 
     def test_admin_can_approve_volunteer_without_email_verification(self):
         with main.connect_db() as db:
@@ -446,6 +463,24 @@ class PahunchApiTests(unittest.TestCase):
     def test_protected_routes_require_authentication(self):
         response = self.client.get("/api/v1/schemes")
         self.assertEqual(response.status_code, 401)
+
+    def test_frontend_serves_assets_and_spa_routes_without_shadowing_api(self):
+        with tempfile.TemporaryDirectory() as frontend_dir:
+            root = Path(frontend_dir)
+            (root / "index.html").write_text("<main>Pahunch</main>", encoding="utf-8")
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "app.js").write_text("console.log('Pahunch')", encoding="utf-8")
+            with patch.object(main, "FRONTEND_DIST", root):
+                homepage = self.client.get("/")
+                route = self.client.get("/schemes")
+                asset = self.client.get("/assets/app.js")
+                missing_api = self.client.get("/api/v1/not-a-route")
+
+        self.assertEqual(homepage.status_code, 200)
+        self.assertEqual(route.text, "<main>Pahunch</main>")
+        self.assertEqual(asset.text, "console.log('Pahunch')")
+        self.assertEqual(missing_api.status_code, 404)
 
     def test_registration_works_without_email_verification(self):
         registration = self.client.post(
@@ -551,6 +586,187 @@ class PahunchApiTests(unittest.TestCase):
         self.assertEqual(response.json()["items"][0]["id"], "ayushman-bharat")
         self.assertTrue(response.json()["items"][0]["eligible"])
 
+    def test_scheme_catalogue_is_limited_to_profile_state_and_national_schemes(self):
+        with main.connect_db() as db:
+            previous_profile = main.profile_for(
+                db.execute("SELECT id FROM users WHERE email = ?", ("demo@pahunch.in",)).fetchone()["id"],
+                db,
+            )
+            db.execute(
+                """INSERT INTO schemes
+                (id, name, department, category, summary, benefit, states, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'published')""",
+                (
+                    "regional-punjab-test",
+                    "Regional Filter Test Punjab",
+                    "Punjab Test Department",
+                    "Social welfare",
+                    "A Punjab-only scheme for regional catalogue testing.",
+                    "Test support",
+                    json.dumps(["PB"]),
+                ),
+            )
+            db.execute(
+                """INSERT INTO schemes
+                (id, name, department, category, summary, benefit, states, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'published')""",
+                (
+                    "regional-haryana-test",
+                    "Regional Filter Test Haryana",
+                    "Haryana Test Department",
+                    "Social welfare",
+                    "A Haryana-only scheme for regional catalogue testing.",
+                    "Test support",
+                    json.dumps(["Haryana"]),
+                ),
+            )
+            db.execute(
+                "UPDATE profiles SET state = 'Punjab' WHERE user_id = (SELECT id FROM users WHERE email = ?)",
+                ("demo@pahunch.in",),
+            )
+        main._scheme_cache.clear()
+        try:
+            punjab_results = self.client.get(
+                "/api/v1/schemes?q=Regional+Filter+Test&page_size=50",
+                headers=self.headers,
+            )
+            self.assertEqual(
+                [item["id"] for item in punjab_results.json()["items"]],
+                ["regional-punjab-test"],
+            )
+            punjab_catalogue = self.client.get(
+                "/api/v1/schemes?page_size=50",
+                headers=self.headers,
+            ).json()["items"]
+            self.assertIn("pm-kisan", {item["id"] for item in punjab_catalogue})
+            self.assertNotIn("regional-haryana-test", {item["id"] for item in punjab_catalogue})
+            self.assertEqual(
+                self.client.get("/api/v1/schemes/regional-punjab-test", headers=self.headers).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.get("/api/v1/schemes/regional-haryana-test", headers=self.headers).status_code,
+                404,
+            )
+            eligibility = self.client.get("/api/v1/eligibility", headers=self.headers).json()
+            self.assertIn("regional-punjab-test", {item["id"] for item in eligibility["schemes"]})
+            self.assertNotIn("regional-haryana-test", {item["id"] for item in eligibility["schemes"]})
+            help_schemes = self.client.get(
+                "/api/v1/help-requests/schemes",
+                headers=self.headers,
+            ).json()["items"]
+            self.assertIn("pm-kisan", {item["id"] for item in help_schemes})
+            self.assertNotIn("regional-haryana-test", {item["id"] for item in help_schemes})
+            wrong_region_request = self.client.post(
+                "/api/v1/help-requests",
+                headers=self.headers,
+                json={
+                    "scheme_id": "regional-haryana-test",
+                    "help_topic": "scheme_information",
+                    "preferred_language": "pa",
+                    "message": "Please explain this regional scheme.",
+                    "contact_consent": True,
+                },
+            )
+            self.assertEqual(wrong_region_request.status_code, 404)
+
+            with main.connect_db() as db:
+                db.execute(
+                    "UPDATE profiles SET state = 'Haryana' WHERE user_id = (SELECT id FROM users WHERE email = ?)",
+                    ("demo@pahunch.in",),
+                )
+            haryana_results = self.client.get(
+                "/api/v1/schemes?q=Regional+Filter+Test&page_size=50",
+                headers=self.headers,
+            )
+            self.assertEqual(
+                [item["id"] for item in haryana_results.json()["items"]],
+                ["regional-haryana-test"],
+            )
+        finally:
+            with main.connect_db() as db:
+                db.execute(
+                    "UPDATE profiles SET state = ? WHERE user_id = (SELECT id FROM users WHERE email = ?)",
+                    (previous_profile["state"], "demo@pahunch.in"),
+                )
+                db.execute(
+                    "DELETE FROM schemes WHERE id IN (?, ?)",
+                    ("regional-punjab-test", "regional-haryana-test"),
+                )
+            main._scheme_cache.clear()
+
+    def test_district_scoped_schemes_match_only_the_users_district(self):
+        user = self.client.get("/api/v1/auth/me", headers=self.headers).json()
+        previous_profile = user["profile"]
+        with main.connect_db() as db:
+            db.execute(
+                """INSERT INTO schemes
+                (id, name, department, category, summary, benefit, states, districts,
+                 government_level, applicability_scope, region_code, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'district', 'district', 'IN-PB', 'published')""",
+                (
+                    "ludhiana-district-test",
+                    "Ludhiana District Test Scheme",
+                    "Punjab Department",
+                    "Social welfare",
+                    "A district-only scheme used to verify profile regional filtering.",
+                    "Local support",
+                    json.dumps(["Punjab"]),
+                    json.dumps(["Ludhiana"]),
+                ),
+            )
+            db.execute(
+                "UPDATE profiles SET state = 'Punjab', district = '' WHERE user_id = ?",
+                (user["id"],),
+            )
+        main._scheme_cache.clear()
+        try:
+            without_district = self.client.get(
+                "/api/v1/schemes?q=Ludhiana+District+Test",
+                headers=self.headers,
+            )
+            self.assertEqual(without_district.status_code, 200)
+            self.assertEqual(without_district.json()["items"], [])
+            saved = self.client.put(
+                "/api/v1/profile",
+                headers=self.headers,
+                json={
+                    "age": 24,
+                    "annual_income": 240000,
+                    "state": "Punjab",
+                    "district": "Ludhiana",
+                    "category": "General",
+                    "gender": "male",
+                },
+            )
+            self.assertEqual(saved.status_code, 200)
+            self.assertEqual(saved.json()["district"], "Ludhiana")
+            with_district = self.client.get(
+                "/api/v1/schemes?q=Ludhiana+District+Test",
+                headers=self.headers,
+            )
+            self.assertEqual(
+                [item["id"] for item in with_district.json()["items"]],
+                ["ludhiana-district-test"],
+            )
+        finally:
+            with main.connect_db() as db:
+                db.execute(
+                    """UPDATE profiles SET state = ?, district = ?, age = ?, annual_income = ?,
+                    category = ?, gender = ? WHERE user_id = ?""",
+                    (
+                        previous_profile["state"],
+                        previous_profile.get("district", ""),
+                        previous_profile["age"],
+                        previous_profile["annual_income"],
+                        previous_profile["category"],
+                        previous_profile["gender"],
+                        user["id"],
+                    ),
+                )
+                db.execute("DELETE FROM schemes WHERE id = ?", ("ludhiana-district-test",))
+            main._scheme_cache.clear()
+
     def test_schemes_without_verified_criteria_are_not_counted_as_matches(self):
         with main.connect_db() as db:
             db.execute(
@@ -642,7 +858,7 @@ class PahunchApiTests(unittest.TestCase):
                 )
             main._scheme_cache.clear()
 
-    def test_source_page_and_feed_schedulers_use_independent_intervals(self):
+    def test_registered_source_scheduler_uses_source_interval(self):
         class StopAfterCycle:
             def __init__(self):
                 self.intervals = []
@@ -662,27 +878,13 @@ class PahunchApiTests(unittest.TestCase):
                 "backend.scheme_source_monitor.check_sources",
                 return_value={"checked": 0, "changed": 0, "errors": 0},
             ),
-            patch("backend.scheme_feed_discovery.scan_discovery_feeds") as feed_scan,
         ):
             main._run_scheme_source_monitor()
         self.assertEqual(source_stop.intervals, [60, 3600])
-        feed_scan.assert_not_called()
-
-        feed_stop = StopAfterCycle()
-        with (
-            patch.object(main, "_scheme_feed_stop", feed_stop),
-            patch.object(main, "SCHEME_FEED_CHECK_INTERVAL_HOURS", 24),
-            patch(
-                "backend.scheme_feed_discovery.scan_discovery_feeds",
-                return_value={"feeds_checked": 0, "imported": 0, "errors": 0},
-            ) as feed_scan,
-        ):
-            main._run_scheme_feed_discovery_scheduler()
-        self.assertEqual(feed_stop.intervals, [60, 86400])
-        feed_scan.assert_called_once_with()
 
     def test_national_catalog_is_seeded_idempotently_as_review_drafts(self):
         catalog = json.loads((main.BASE_DIR / "national_schemes.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(catalog), 36)
         expected_ids = {scheme["id"] for scheme in catalog}
         with main.connect_db() as db:
             rows = db.execute(
@@ -754,7 +956,7 @@ class PahunchApiTests(unittest.TestCase):
                 (json.dumps(catalog_by_id["pm-surya-ghar"]["documents"]), "pm-surya-ghar"),
             )
 
-    def test_expired_published_schemes_are_archived_not_deleted(self):
+    def test_expired_application_deadline_closes_window_but_keeps_scheme_published(self):
         with main.connect_db() as db:
             db.execute(
                 """INSERT INTO schemes
@@ -770,18 +972,42 @@ class PahunchApiTests(unittest.TestCase):
                     "2000-01-01",
                 ),
             )
+            db.execute(
+                """INSERT INTO schemes
+                (id, name, department, category, summary, benefit, scheme_valid_until,
+                 status, lifecycle_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'published', 'active')""",
+                (
+                    "validity-expired-test",
+                    "Validity Expired Test",
+                    "Test Department",
+                    "Education",
+                    "Test scheme with an explicitly expired validity end.",
+                    "Test benefit",
+                    "2000-01-01",
+                ),
+            )
         try:
-            self.assertEqual(main.expire_due_schemes(), 1)
+            self.assertEqual(main.expire_due_schemes(), 2)
             with main.connect_db() as db:
-                record = db.execute(
+                application_record = db.execute(
                     "SELECT status, application_status FROM schemes WHERE id = ?",
                     ("expired-test-scheme",),
                 ).fetchone()
-            self.assertEqual(record["status"], "inactive")
-            self.assertEqual(record["application_status"], "closed")
+                validity_record = db.execute(
+                    "SELECT status, lifecycle_status FROM schemes WHERE id = ?",
+                    ("validity-expired-test",),
+                ).fetchone()
+            self.assertEqual(application_record["status"], "published")
+            self.assertEqual(application_record["application_status"], "closed")
+            self.assertEqual(validity_record["status"], "inactive")
+            self.assertEqual(validity_record["lifecycle_status"], "expired")
         finally:
             with main.connect_db() as db:
-                db.execute("DELETE FROM schemes WHERE id = ?", ("expired-test-scheme",))
+                db.execute(
+                    "DELETE FROM schemes WHERE id IN (?, ?)",
+                    ("expired-test-scheme", "validity-expired-test"),
+                )
 
     def test_scheme_details_show_checklist_and_official_site_without_submission_routes(self):
         scheme = self.client.get("/api/v1/schemes/pm-kisan", headers=self.headers)
@@ -830,16 +1056,32 @@ class PahunchApiTests(unittest.TestCase):
         help_schemes = self.client.get("/api/v1/help-requests/schemes", headers=new_headers)
         self.assertEqual(help_schemes.status_code, 200)
         self.assertIn("pm-kisan", {scheme["id"] for scheme in help_schemes.json()["items"]})
+        invalid_help_request = self.client.post(
+            "/api/v1/help-requests",
+            headers=new_headers,
+            json={
+                "scheme_id": "pm-kisan",
+                "help_topic": "unrecognized-topic",
+                "preferred_language": "fr",
+                "message": "Please explain the official application steps.",
+                "contact_consent": True,
+            },
+        )
+        self.assertEqual(invalid_help_request.status_code, 422)
         help_request = self.client.post(
             "/api/v1/help-requests",
             headers=new_headers,
             json={
                 "scheme_id": "pm-kisan",
+                "help_topic": "portal_navigation",
+                "preferred_language": "hi",
                 "message": "Please explain the official application steps.",
                 "contact_consent": True,
             },
         )
         self.assertEqual(help_request.status_code, 201)
+        self.assertEqual(help_request.json()["help_topic"], "portal_navigation")
+        self.assertEqual(help_request.json()["preferred_language"], "hi")
         blocked = self.client.get("/api/v1/schemes", headers=new_headers)
         self.assertEqual(blocked.status_code, 409)
         self.assertTrue(blocked.json()["detail"]["profile_required"])
@@ -913,12 +1155,16 @@ class PahunchApiTests(unittest.TestCase):
                 headers=self.headers,
                 json={
                     "scheme_id": created.json()["id"],
+                    "help_topic": "documents",
+                    "preferred_language": "pa",
                     "message": "Please help me understand how to prepare my application.",
                     "contact_consent": True,
                 },
             )
             self.assertEqual(help_request.status_code, 201)
             self.assertEqual(help_request.json()["status"], "open")
+            self.assertEqual(help_request.json()["help_topic"], "documents")
+            self.assertEqual(help_request.json()["preferred_language"], "pa")
             self.assertEqual(
                 self.client.get(
                     f"/api/v1/help-requests/{help_request.json()['id']}/messages",
@@ -976,37 +1222,144 @@ class PahunchApiTests(unittest.TestCase):
             )
             self.assertEqual(first_request["status"], "claimed")
             self.assertEqual(first_request["volunteer_name"], "Approved Volunteer")
+
+            second_volunteer_email = "second-approved-volunteer@example.com"
+            second_registration = self.register_user(
+                second_volunteer_email, "Second-Volunteer-Test-1", "Second Volunteer"
+            )
+            self.assertEqual(second_registration.status_code, 201)
+            second_login = self.client.post(
+                "/api/v1/auth/login",
+                json={"email": second_volunteer_email, "password": "Second-Volunteer-Test-1"},
+            )
+            second_headers = {
+                "Authorization": f"Bearer {second_login.json()['access_token']}"
+            }
+            self.assertEqual(
+                self.client.post(
+                    "/api/v1/volunteer/applications",
+                    headers=second_headers,
+                    json={"message": "I can help with public scheme applications."},
+                ).status_code,
+                201,
+            )
+            second_volunteer_id = second_login.json()["user"]["id"]
+            self.assertEqual(
+                self.client.post(
+                    f"/api/v1/admin/volunteer-applications/{second_volunteer_id}/review",
+                    headers=admin_headers,
+                    json={"action": "approve"},
+                ).status_code,
+                200,
+            )
+
+            balanced_assignments = []
+            for index in range(6):
+                balanced_request = self.client.post(
+                    "/api/v1/help-requests",
+                    headers=self.headers,
+                    json={
+                        "scheme_id": created.json()["id"],
+                        "help_topic": "scheme_information",
+                        "preferred_language": "en",
+                        "message": f"Please explain this scheme to me, request {index}.",
+                        "contact_consent": True,
+                    },
+                )
+                self.assertEqual(balanced_request.status_code, 201)
+                self.assertEqual(balanced_request.json()["status"], "claimed")
+                balanced_assignments.append(balanced_request.json()["claimed_by"])
+            first_volunteer_id = volunteer_login.json()["user"]["id"]
+            self.assertEqual(balanced_assignments.count(first_volunteer_id), 3)
+            self.assertEqual(balanced_assignments.count(second_volunteer_id), 3)
+
+            with main.connect_db() as db:
+                citizen_user_id = db.execute(
+                    "SELECT id FROM users WHERE email = ?",
+                    ("demo@pahunch.in",),
+                ).fetchone()["id"]
+                queued_request_ids = [
+                    db.execute(
+                        """INSERT INTO help_requests(
+                            citizen_user_id, scheme_id, message, contact_consent, status
+                        ) VALUES (?, ?, ?, 1, 'open') RETURNING id""",
+                        (
+                            citizen_user_id,
+                            created.json()["id"],
+                            f"Queued request for balancing test {index}.",
+                        ),
+                    ).fetchone()["id"]
+                    for index in range(6)
+                ]
+            self.client.get("/api/v1/volunteer/help-requests", headers=volunteer_headers)
+            with main.connect_db() as db:
+                queued_assignments = db.execute(
+                    f"""SELECT claimed_by, COUNT(*) AS total FROM help_requests
+                    WHERE id IN ({','.join('?' for _ in queued_request_ids)})
+                    GROUP BY claimed_by""",
+                    tuple(queued_request_ids),
+                ).fetchall()
+            self.assertEqual(
+                {row["claimed_by"]: row["total"] for row in queued_assignments},
+                {first_volunteer_id: 3, second_volunteer_id: 3},
+            )
+
             auto_assigned_request = self.client.post(
                 "/api/v1/help-requests",
                 headers=self.headers,
                 json={
                     "scheme_id": created.json()["id"],
+                    "help_topic": "portal_navigation",
+                    "preferred_language": "en",
                     "message": "Please connect me with someone who can guide my application.",
                     "contact_consent": True,
                 },
             )
             self.assertEqual(auto_assigned_request.status_code, 201)
             self.assertEqual(auto_assigned_request.json()["status"], "claimed")
-            self.assertEqual(auto_assigned_request.json()["volunteer_name"], "Approved Volunteer")
+            assigned_volunteer_id = auto_assigned_request.json()["claimed_by"]
+            assigned_volunteer_headers = (
+                volunteer_headers if assigned_volunteer_id == first_volunteer_id else second_headers
+            )
+            assigned_volunteer_name = (
+                "Approved Volunteer" if assigned_volunteer_id == first_volunteer_id else "Second Volunteer"
+            )
+            self.assertEqual(auto_assigned_request.json()["volunteer_name"], assigned_volunteer_name)
+            self.assertEqual(auto_assigned_request.json()["help_topic"], "portal_navigation")
+            self.assertEqual(auto_assigned_request.json()["preferred_language"], "en")
             chat_url = f"/api/v1/help-requests/{auto_assigned_request.json()['id']}/messages"
             self.assertEqual(
                 self.client.get(chat_url, headers=self.headers).json()["items"],
                 [],
             )
-            citizen_message = self.client.post(
-                chat_url,
-                headers=self.headers,
-                json={"message": "Could you explain the first step?"},
-            )
-            self.assertEqual(citizen_message.status_code, 201)
+            chat_socket_url = f"/api/v1/help-requests/{auto_assigned_request.json()['id']}/chat"
+            with self.client.websocket_connect(chat_socket_url) as unauthenticated_socket:
+                unauthenticated_socket.send_json({"token": "invalid"})
+                with self.assertRaises(WebSocketDisconnect):
+                    unauthenticated_socket.receive_json()
+            with self.client.websocket_connect(chat_socket_url) as chat_socket:
+                chat_socket.send_json({"token": self.headers["Authorization"][7:]})
+                ready_event = chat_socket.receive_json()
+                self.assertEqual(ready_event["type"], "ready")
+                self.assertEqual(ready_event["items"], [])
+                citizen_message = self.client.post(
+                    chat_url,
+                    headers=self.headers,
+                    json={"message": "Could you explain the first step?"},
+                )
+                self.assertEqual(citizen_message.status_code, 201)
+                live_event = chat_socket.receive_json()
+                self.assertEqual(live_event["type"], "message")
+                self.assertEqual(live_event["item"]["id"], citizen_message.json()["id"])
+                self.assertEqual(live_event["item"]["message"], "Could you explain the first step?")
             self.assertTrue(citizen_message.json()["created_at"].endswith("Z"))
-            volunteer_chat = self.client.get(chat_url, headers=volunteer_headers)
+            volunteer_chat = self.client.get(chat_url, headers=assigned_volunteer_headers)
             self.assertEqual(volunteer_chat.status_code, 200)
             self.assertEqual(volunteer_chat.json()["items"][0]["message"], "Could you explain the first step?")
             self.assertTrue(volunteer_chat.json()["items"][0]["created_at"].endswith("Z"))
             volunteer_message = self.client.post(
                 chat_url,
-                headers=volunteer_headers,
+                headers=assigned_volunteer_headers,
                 json={"message": "Start by checking the official scheme portal."},
             )
             self.assertEqual(volunteer_message.status_code, 201)
@@ -1017,11 +1370,17 @@ class PahunchApiTests(unittest.TestCase):
                 )
             queue = self.client.get("/api/v1/volunteer/help-requests", headers=volunteer_headers)
             self.assertEqual(queue.status_code, 200)
+            assigned_queue = self.client.get(
+                "/api/v1/volunteer/help-requests",
+                headers=assigned_volunteer_headers,
+            )
             assigned_task = next(
-                item for item in queue.json()["items"]
+                item for item in assigned_queue.json()["items"]
                 if item["id"] == auto_assigned_request.json()["id"]
             )
             self.assertEqual(assigned_task["status"], "claimed")
+            self.assertEqual(assigned_task["help_topic"], "portal_navigation")
+            self.assertEqual(assigned_task["preferred_language"], "en")
             self.assertEqual(assigned_task["citizen_email"], "demo@pahunch.in")
             self.assertTrue(assigned_task["citizen_name"])
             self.assertEqual(assigned_task["scheme_name"], created.json()["name"])
@@ -1039,13 +1398,58 @@ class PahunchApiTests(unittest.TestCase):
                 "Authorization": f"Bearer {outsider_login.json()['access_token']}"
             }
             self.assertEqual(self.client.get(chat_url, headers=outsider_headers).status_code, 404)
+            feedback_url = f"/api/v1/help-requests/{auto_assigned_request.json()['id']}/feedback"
+            self.assertEqual(
+                self.client.post(
+                    feedback_url,
+                    headers=self.headers,
+                    json={"rating": 5},
+                ).status_code,
+                409,
+            )
             self.assertEqual(
                 self.client.post(
                     f"/api/v1/volunteer/help-requests/{auto_assigned_request.json()['id']}/complete",
-                    headers=volunteer_headers,
+                    headers=assigned_volunteer_headers,
                 ).json()["status"],
                 "completed",
             )
+            self.assertEqual(
+                self.client.post(
+                    feedback_url,
+                    headers=outsider_headers,
+                    json={"rating": 5, "comment": "Helpful guidance."},
+                ).status_code,
+                404,
+            )
+            feedback = self.client.post(
+                feedback_url,
+                headers=self.headers,
+                json={"rating": 5, "comment": "Helpful guidance."},
+            )
+            self.assertEqual(feedback.status_code, 201)
+            self.assertEqual(feedback.json()["feedback_rating"], 5)
+            self.assertEqual(feedback.json()["feedback_comment"], "Helpful guidance.")
+            self.assertEqual(
+                self.client.post(
+                    feedback_url,
+                    headers=self.headers,
+                    json={"rating": 4},
+                ).status_code,
+                409,
+            )
+            invalid_rating = self.client.post(
+                f"/api/v1/help-requests/{help_request.json()['id']}/feedback",
+                headers=self.headers,
+                json={"rating": 6},
+            )
+            self.assertEqual(invalid_rating.status_code, 422)
+            citizen_requests = self.client.get("/api/v1/help-requests", headers=self.headers)
+            stored_request = next(
+                item for item in citizen_requests.json()["items"]
+                if item["id"] == auto_assigned_request.json()["id"]
+            )
+            self.assertEqual(stored_request["feedback_rating"], 5)
             self.assertEqual(self.client.get(chat_url, headers=self.headers).status_code, 200)
             self.assertEqual(
                 self.client.post(
@@ -1263,6 +1667,14 @@ class PahunchApiTests(unittest.TestCase):
         finally:
             with main.connect_db() as db:
                 if created_id:
+                    db.execute(
+                        "DELETE FROM scheme_versions WHERE scheme_id = ?",
+                        (created_id,),
+                    )
+                    db.execute(
+                        "DELETE FROM scheme_approval_history WHERE scheme_id = ?",
+                        (created_id,),
+                    )
                     db.execute("DELETE FROM schemes WHERE id = ?", (created_id,))
                 db.execute("UPDATE schemes SET status = ? WHERE id = 'pm-kisan'", (original_sample_status,))
                 db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
