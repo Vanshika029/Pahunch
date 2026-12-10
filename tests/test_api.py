@@ -141,6 +141,11 @@ class PahunchApiTests(unittest.TestCase):
     def test_scheme_source_monitor_flags_changes_for_admin_review(self):
         blocked_host = scheme_source_monitor._fetch_source("https://example.com")
         self.assertIn("not approved", blocked_host.error)
+        with patch.dict("os.environ", {"PAHUNCH_MYSCHEME_AUTHORIZED": ""}):
+            with self.assertRaisesRegex(ValueError, "written authorization"):
+                scheme_source_monitor._validate_source_url(
+                    "https://www.myscheme.gov.in/schemes"
+                )
         with patch(
             "backend.scheme_source_monitor.socket.getaddrinfo",
             return_value=[(2, 1, 6, "", ("127.0.0.1", 443))],
@@ -401,6 +406,16 @@ class PahunchApiTests(unittest.TestCase):
             main._scheme_cache.clear()
 
     def test_source_registry_is_admin_only_regional_and_soft_deletable(self):
+        with main.connect_db() as db:
+            seeded_service_portal = db.execute(
+                "SELECT source_url FROM scheme_sources WHERE id = ?",
+                ("india-services",),
+            ).fetchone()
+        self.assertIsNotNone(seeded_service_portal)
+        self.assertEqual(
+            seeded_service_portal["source_url"],
+            "https://services.india.gov.in/",
+        )
         forbidden = self.client.get("/api/v1/admin/scheme-sources", headers=self.headers)
         self.assertEqual(forbidden.status_code, 403)
         with main.connect_db() as db:

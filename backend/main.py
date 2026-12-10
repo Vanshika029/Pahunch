@@ -84,6 +84,7 @@ SCHEME_REGIONS = (
 )
 INITIAL_SCHEME_SOURCES = (
     ("india-schemes", "India.gov.in Schemes", "https://www.india.gov.in/my-government/schemes", "central", "IN", "", "General"),
+    ("india-services", "National Government Services Portal", "https://services.india.gov.in/", "central", "IN", "", "Government services"),
     ("data-gov-in", "Open Government Data Platform India", "https://www.data.gov.in/", "central", "IN", "", "Open data"),
     ("pm-kisan", "PM-KISAN", "https://pmkisan.gov.in/", "central", "IN", "", "Agriculture"),
     ("pm-jay", "Ayushman Bharat PM-JAY", "https://pmjay.gov.in/", "central", "IN", "", "Healthcare"),

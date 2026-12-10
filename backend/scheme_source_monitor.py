@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
 import socket
 import threading
@@ -134,6 +135,11 @@ def _validate_source_url(
         raise ValueError("Invalid source URL") from error
 
     approved_host = any(hostname == root or hostname.endswith(f".{root}") for root in approved_roots)
+    if (
+        (hostname == "myscheme.gov.in" or hostname.endswith(".myscheme.gov.in"))
+        and os.getenv("PAHUNCH_MYSCHEME_AUTHORIZED", "").strip().lower() != "true"
+    ):
+        raise ValueError("myScheme automated access requires written authorization")
     if (
         parsed.scheme != "https"
         or not hostname
