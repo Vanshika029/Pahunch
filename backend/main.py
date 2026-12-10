@@ -100,6 +100,7 @@ INITIAL_SCHEME_SOURCES = (
     ("barnala-schemes", "Barnala District Scheme Listing", "https://barnala.gov.in/list-of-punjab-govt-schemes/", "district", "IN-PB", "Barnala", "District administration"),
     ("igod-punjab", "IGOD Punjab Organizations", "https://igod.gov.in/sg/PB/SPMA/organizations", "state", "IN-PB", "Punjab", "Government directory"),
 )
+SUKANYA_SOURCE_URL = "https://www.indiapost.gov.in/banking-services/savings"
 INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
 _scheme_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _request_counts: dict[str, tuple[int, float]] = {}
@@ -680,6 +681,16 @@ def initialize_database() -> None:
                 lock_owner TEXT,
                 lock_expires_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS scheme_source_check_runs (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                checked INTEGER NOT NULL DEFAULT 0,
+                errors INTEGER NOT NULL DEFAULT 0,
+                candidates INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
                 applied_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -846,11 +857,36 @@ def initialize_database() -> None:
                 ("https://pmkisan.gov.in/", "pm-kisan"),
                 ("https://pmjay.gov.in/", "ayushman-bharat"),
                 ("https://pmay-urban.gov.in/", "pm-awas-urban"),
-                ("https://www.indiapost.gov.in/", "sukanya-samriddhi"),
+                (SUKANYA_SOURCE_URL, "sukanya-samriddhi"),
                 ("https://scholarships.gov.in/", "national-scholarship"),
                 ("https://www.mudra.org.in/", "pm-mudra"),
             ],
         )
+        db.execute(
+            """UPDATE schemes SET source_url = ?
+            WHERE id = 'sukanya-samriddhi' AND source_url = 'https://www.indiapost.gov.in/'""",
+            (SUKANYA_SOURCE_URL,),
+        )
+        replacement_source = db.execute(
+            "SELECT id FROM scheme_sources WHERE source_url = ?",
+            (SUKANYA_SOURCE_URL,),
+        ).fetchone()
+        if replacement_source:
+            db.execute(
+                """UPDATE scheme_sources SET active = 0, updated_at = CURRENT_TIMESTAMP
+                WHERE source_url = 'https://www.indiapost.gov.in/'
+                AND name = 'Scheme source: Sukanya Samriddhi Yojana'""",
+            )
+        else:
+            db.execute(
+                """UPDATE scheme_sources SET source_url = ?, last_checked_at = NULL,
+                last_successful_scan = NULL, last_discovered_update = NULL, last_error = '',
+                etag = '', last_modified = '', content_hash = '', retry_after = NULL,
+                reliability_status = 'unverified', updated_at = CURRENT_TIMESTAMP
+                WHERE source_url = 'https://www.indiapost.gov.in/'
+                AND name = 'Scheme source: Sukanya Samriddhi Yojana'""",
+                (SUKANYA_SOURCE_URL,),
+            )
         db.execute(
             """UPDATE schemes SET status = 'draft', approved_at = NULL, last_verified_at = ''
             WHERE is_sample_data = 1 AND status = 'published' AND approved_by IS NULL"""
@@ -877,7 +913,7 @@ def initialize_database() -> None:
                     ("sukanya-samriddhi", "Sukanya Samriddhi Yojana", "Ministry of Finance", "Education",
                      "Long-term savings account for the future of a girl child under 10.", "Tax-saving savings account with competitive interest", None, 0, 10,
                      "[]", "[]", json.dumps(["female"]), json.dumps(["Girl child's birth certificate", "Parent/guardian Aadhaar", "Address proof"]),
-                     None, 0, "https://www.indiapost.gov.in/", "", 1, "draft"),
+                     None, 0, SUKANYA_SOURCE_URL, "", 1, "draft"),
                     ("national-scholarship", "National Scholarship Portal", "Ministry of Education", "Education",
                      "A single-window portal for central and state student scholarships.", "Scholarship support varies by programme", 250000, 16, 30,
                      "[]", "[]", "[]", json.dumps(["Previous-year marksheet", "Income certificate", "Bank account details", "Aadhaar card"]),
@@ -2812,37 +2848,127 @@ def disable_scheme_source(source_id: str, user: Any = Depends(admin_user)) -> di
     return {"status": "inactive", "message": "Source monitoring disabled; scan history was retained."}
 
 
-@app.post("/api/v1/admin/schemes/check-sources")
-def run_scheme_source_checks(user: Any = Depends(admin_user)) -> dict[str, Any]:
+def _run_scheme_source_check_job(run_id: str, lock_owner: str) -> None:
     from backend.scheme_source_monitor import (
         SourceCheckBusy,
-        check_sources,
+        _release_job_lock,
         scan_registered_sources,
     )
 
+    checked = errors = candidates = 0
+    status = "failed"
+    error_message = ""
     try:
-        result = check_sources()
-        registry_scan = scan_registered_sources(force=True)
+        for attempt in range(60):
+            try:
+                registry_scan = scan_registered_sources(force=True)
+                break
+            except SourceCheckBusy:
+                if attempt == 59:
+                    raise
+                time.sleep(2)
+        checked = registry_scan["checked"]
+        errors = registry_scan["errors"]
+        candidates = registry_scan["candidates"]
+        status = "completed"
     except SourceCheckBusy as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    record_audit(
-        user["id"],
-        "check",
-        "scheme_sources",
-        "all",
-        {},
-        {
-            "checked": result["checked"],
-            "changed": result["changed"],
-            "errors": result["errors"],
-            "registry_scan": {
-                "checked": registry_scan["checked"],
-                "candidates": registry_scan["candidates"],
-                "errors": registry_scan["errors"],
-            },
-        },
-    )
-    return {**result, "registry_scan": registry_scan}
+        error_message = str(error)
+    except Exception as error:
+        _logger.exception("Manual scheme source check failed")
+        error_message = f"Source scan failed ({type(error).__name__}). Check the Render service logs."
+    finally:
+        completed_at = datetime.now(timezone.utc).isoformat()
+        try:
+            with connect_db() as db:
+                db.execute(
+                    """UPDATE scheme_source_check_runs SET status = ?, completed_at = ?,
+                    checked = ?, errors = ?, candidates = ?, error = ?
+                    WHERE id = ?""",
+                    (
+                        status, completed_at, checked, errors, candidates, error_message, run_id,
+                    ),
+                )
+        except (sqlite3.Error, psycopg.Error):
+            _logger.exception("Could not save manual scheme source check result")
+        finally:
+            _release_job_lock("manual_scheme_source_check", lock_owner)
+
+
+@app.post("/api/v1/admin/schemes/check-sources")
+def run_scheme_source_checks(user: Any = Depends(admin_user)) -> dict[str, str]:
+    from backend.scheme_source_monitor import _claim_job_lock
+
+    lock_owner = _claim_job_lock("manual_scheme_source_check")
+    if not lock_owner:
+        with connect_db() as db:
+            existing = db.execute(
+                """SELECT id FROM scheme_source_check_runs WHERE status = 'running'
+                ORDER BY started_at DESC LIMIT 1"""
+            ).fetchone()
+        if existing:
+            return {"id": existing["id"], "status": "running"}
+        raise HTTPException(status_code=409, detail="A scheme source check is already running")
+
+    run_id = secrets.token_urlsafe(18)
+    started_at = datetime.now(timezone.utc).isoformat()
+    try:
+        with connect_db() as db:
+            db.execute(
+                """INSERT INTO scheme_source_check_runs (id, status, started_at)
+                VALUES (?, 'running', ?)""",
+                (run_id, started_at),
+            )
+        record_audit(
+            user["id"],
+            "check",
+            "scheme_sources",
+            "all",
+            {},
+            {"run_id": run_id, "status": "running"},
+        )
+        threading.Thread(
+            target=_run_scheme_source_check_job,
+            args=(run_id, lock_owner),
+            name="pahunch-manual-scheme-source-check",
+            daemon=True,
+        ).start()
+    except Exception as error:
+        from backend.scheme_source_monitor import _release_job_lock
+
+        try:
+            with connect_db() as db:
+                db.execute(
+                    """UPDATE scheme_source_check_runs SET status = 'failed',
+                    completed_at = ?, error = ? WHERE id = ?""",
+                    (
+                        datetime.now(timezone.utc).isoformat(),
+                        "Could not start the source scan worker.",
+                        run_id,
+                    ),
+                )
+        except (sqlite3.Error, psycopg.Error):
+            _logger.exception("Could not save failed scheme source check startup")
+        _release_job_lock("manual_scheme_source_check", lock_owner)
+        if isinstance(error, RuntimeError):
+            raise HTTPException(status_code=503, detail="Could not start the source scan worker") from error
+        raise
+    return {"id": run_id, "status": "running"}
+
+
+@app.get("/api/v1/admin/schemes/check-sources/{run_id}")
+def get_scheme_source_check_run(
+    run_id: str,
+    user: Any = Depends(admin_user),
+) -> dict[str, Any]:
+    with connect_db() as db:
+        row = db.execute(
+            """SELECT id, status, started_at, completed_at, checked,
+            errors, candidates, error FROM scheme_source_check_runs WHERE id = ?""",
+            (run_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Scheme source check run not found")
+    return dict(row)
 
 
 @app.get("/api/v1/admin/audit-logs")

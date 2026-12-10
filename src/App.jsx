@@ -1199,7 +1199,7 @@ function schemeSourceIssue(error, language) {
     return tr('This document has no selectable text. Use an HTML page or text-based PDF.', language)
   }
   if (/PAHUNCH_GEMINI_API_KEY/i.test(error || '')) {
-    return tr('Page retrieval works, but structured extraction needs a Gemini API key in Render.', language)
+    return tr('Page retrieval works. Add PAHUNCH_GEMINI_API_KEY in Render → pahunch service → Environment, save, then scan again.', language)
   }
   if (/ConnectTimeout|ConnectError|timed out/i.test(error || '')) {
     return tr('The site did not respond. Try again later or choose another official page.', language)
@@ -1286,7 +1286,19 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
     setCheckingSources(true)
     setError('')
     try {
-      const result = await request('/admin/schemes/check-sources', { method: 'POST' }, token)
+      const started = await request('/admin/schemes/check-sources', { method: 'POST' }, token)
+      const deadline = Date.now() + 15 * 60 * 1000
+      let result = started
+      while (result.status === 'running' && Date.now() < deadline) {
+        await new Promise(resolve => window.setTimeout(resolve, 3000))
+        result = await request(`/admin/schemes/check-sources/${encodeURIComponent(started.id)}`, {}, token)
+      }
+      if (result.status === 'running') {
+        throw new Error(text('The scan is still running. Wait a little and check this page again.', 'जाँच अभी चल रही है। थोड़ी देर बाद इस पृष्ठ को फिर देखें।'))
+      }
+      if (result.status !== 'completed') {
+        throw new Error(result.error || text('The source scan failed. Check the service logs and try again.', 'स्रोत जाँच विफल हुई। सेवा लॉग देखें और फिर प्रयास करें।'))
+      }
       onSourceChecked?.(result)
     } catch (err) {
       setError(err.message)
@@ -1491,7 +1503,6 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
         <section className="source-check-panel" aria-label={text('Official source checks', 'आधिकारिक स्रोत जाँच')}>
           <div className="source-check-heading">
             <div><strong>{text('Official-source monitoring', 'आधिकारिक स्रोत निगरानी')}</strong><p>{text('Pahunch checks approved scheme pages weekly and flags visible text changes. It never edits or publishes scheme details automatically.', 'Pahunch हर सप्ताह स्वीकृत योजना पृष्ठों की जाँच करता है और पाठ में बदलाव दिखाता है। यह विवरण अपने-आप संपादित या प्रकाशित नहीं करता।')}</p>{lastSourceCheckAt && <small className="source-check-last-run">{text('Last checked', 'अंतिम जाँच')}: {new Date(lastSourceCheckAt).toLocaleString(({ en: 'en-IN', hi: 'hi-IN', pa: 'pa-IN' })[language] || 'en-IN')}</small>}</div>
-            <button type="button" className="button button-outline" onClick={checkOfficialSources} disabled={checkingSources}><RefreshCw size={15} className={checkingSources ? 'source-check-spinning' : ''} />{checkingSources ? text('Checking…', 'जाँच हो रही है…') : text('Check sources now', 'अभी स्रोत जाँचें')}</button>
           </div>
           {sourceChecks.length === 0
             ? <p className="source-check-empty">{text('No sources are available to check.', 'जाँच के लिए कोई स्रोत उपलब्ध नहीं है।')}</p>
@@ -1508,7 +1519,8 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
         </section>
         <section className="source-check-panel" aria-label={text('Official website discovery', 'आधिकारिक वेबसाइट खोज')}>
           <div className="source-check-heading">
-            <div><strong>{text('Official web sources', 'आधिकारिक वेब स्रोत')}</strong><p>{text('Pahunch scans registered official pages, PDFs, and sitemaps. It respects robots.txt and will not bypass sites that block automated access. Scraped schemes go to the separate Review queue for approval.', 'Pahunch पंजीकृत आधिकारिक पृष्ठों, PDF और साइटमैप को स्कैन करता है। यह robots.txt का पालन करता है और स्वचालित पहुँच रोकने वाली साइटों को बायपास नहीं करेगा। स्क्रैप की गई योजनाएँ स्वीकृति के लिए अलग समीक्षा कतार में जाती हैं।')}</p></div>
+            <div><strong>{text('Official web sources', 'आधिकारिक वेब स्रोत')}</strong><p>{text('Scan registered official pages, PDFs, and sitemaps. Pahunch respects robots.txt; discovered schemes go to Review queue and are never published automatically. A scan may take a few minutes.', 'पंजीकृत आधिकारिक पृष्ठों, PDF और साइटमैप को स्कैन करें। Pahunch robots.txt का पालन करता है; मिली योजनाएँ समीक्षा कतार में जाती हैं और स्वतः प्रकाशित नहीं होतीं। स्कैन में कुछ मिनट लग सकते हैं।')}</p></div>
+            <button type="button" className="button button-outline" onClick={checkOfficialSources} disabled={checkingSources}><RefreshCw size={15} className={checkingSources ? 'source-check-spinning' : ''} />{checkingSources ? text('Scanning…', 'स्कैन हो रहा है…') : text('Scan sources now', 'स्रोत स्कैन करें')}</button>
           </div>
           <div className="source-health-summary">
             <div><strong>{registeredSources.length}</strong><span>{text('Active sources', 'सक्रिय स्रोत')}</span></div>
@@ -2166,7 +2178,7 @@ function App() {
             {page === 'volunteer' && isVolunteer && <VolunteerRequestsPanel token={token} currentUserId={user?.id} volunteerName={user?.full_name} language={language} />}
             {page === 'volunteers' && isAdmin && <VolunteerApplicationsPanel token={token} applications={volunteerApplications} onReviewed={() => { setNotice('Volunteer access updated.'); refresh() }} onRefresh={() => refresh()} language={language} />}
             {page === 'review' && user?.role === 'admin' && <ReviewQueuePanel token={token} schemes={adminSchemes} candidates={discoveryCandidates} auditLogs={auditLogs} onReviewed={() => { setNotice(language === 'hi' ? 'समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
-            {page === 'admin' && user?.role === 'admin' && <AdminConsole token={token} schemes={adminSchemes} profiles={adminProfiles} auditLogs={auditLogs} sourceChecks={sourceChecks} registeredSources={registeredSources} onSourcesChanged={setRegisteredSources} onCreated={isEditing => { setNotice(language === 'hi' ? (isEditing ? 'योजना बदल दी गई है और समीक्षा के लिए भेजी गई है।' : 'योजना जोड़ दी गई।') : (isEditing ? 'Scheme updated and sent for review.' : 'Scheme added to the catalogue.')); refresh() }} onImported={({ imported, skipped }) => { setNotice(language === 'hi' ? (imported ? `${imported} योजनाएँ समीक्षा के लिए आयात हुईं; ${skipped} पहले से मौजूद थीं।` : 'कोई नई योजना नहीं मिली; मौजूदा रिकॉर्ड नहीं बदले।') : (imported ? `${imported} schemes imported as drafts for review; ${skipped} existing records were left unchanged.` : 'No new schemes found; existing records were left unchanged.')); refresh() }} onSourceChecked={result => { setSourceChecks(result.items); setNotice(language === 'hi' ? `${result.checked} स्रोत जाँचे गए; ${result.changed} बदले और ${result.errors} में त्रुटि मिली।` : `Checked ${result.checked} sources: ${result.changed} changed, ${result.errors} errors.`); refresh() }} onDeleted={(message, schemeId) => { setAdminSchemes(current => current.filter(scheme => scheme.id !== schemeId)); setNotice(message || (language === 'hi' ? 'योजना हटा दी गई।' : 'Scheme removed.')); refresh() }} onReviewed={() => { setNotice(language === 'hi' ? 'योजना की समीक्षा अपडेट हो गई।' : 'Scheme review updated.'); refresh() }} language={language} />}
+            {page === 'admin' && user?.role === 'admin' && <AdminConsole token={token} schemes={adminSchemes} profiles={adminProfiles} auditLogs={auditLogs} sourceChecks={sourceChecks} registeredSources={registeredSources} onSourcesChanged={setRegisteredSources} onCreated={isEditing => { setNotice(language === 'hi' ? (isEditing ? 'योजना बदल दी गई है और समीक्षा के लिए भेजी गई है।' : 'योजना जोड़ दी गई।') : (isEditing ? 'Scheme updated and sent for review.' : 'Scheme added to the catalogue.')); refresh() }} onImported={({ imported, skipped }) => { setNotice(language === 'hi' ? (imported ? `${imported} योजनाएँ समीक्षा के लिए आयात हुईं; ${skipped} पहले से मौजूद थीं।` : 'कोई नई योजना नहीं मिली; मौजूदा रिकॉर्ड नहीं बदले।') : (imported ? `${imported} schemes imported as drafts for review; ${skipped} existing records were left unchanged.` : 'No new schemes found; existing records were left unchanged.')); refresh() }} onSourceChecked={result => { setNotice(language === 'hi' ? `${result.checked} स्रोत जाँचे गए; ${result.candidates} समीक्षा उम्मीदवार मिले; ${result.errors} में त्रुटि मिली।` : `Checked ${result.checked} sources; found ${result.candidates} review candidates; ${result.errors} errors.`); refresh() }} onDeleted={(message, schemeId) => { setAdminSchemes(current => current.filter(scheme => scheme.id !== schemeId)); setNotice(message || (language === 'hi' ? 'योजना हटा दी गई।' : 'Scheme removed.')); refresh() }} onReviewed={() => { setNotice(language === 'hi' ? 'योजना की समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
           </>}
           <footer className="page-footer"><span>© 2026 Pahunch <span>·</span> {tr('Made to make support easier to reach.', language)}</span>{!isAdmin && <button onClick={() => setAssistantOpen(true)}><CircleHelp size={14} /> {tr('Help & guidance', language)}</button>}<button className="footer-signout" onClick={signOut}><LogOut size={14} /> {tr('Sign out', language)}</button></footer>
         </div>

@@ -1,5 +1,7 @@
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -167,33 +169,33 @@ class PahunchApiTests(unittest.TestCase):
         )
         admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
+        def wait_for_scan(started):
+            run_id = started.json()["id"]
+            for _ in range(100):
+                result = self.client.get(
+                    f"/api/v1/admin/schemes/check-sources/{run_id}",
+                    headers=admin_headers,
+                )
+                self.assertEqual(result.status_code, 200)
+                if result.json()["status"] != "running":
+                    return result.json()
+                time.sleep(0.01)
+            self.fail("Background source scan did not finish")
+
         with patch(
             "backend.scheme_source_monitor._fetch_source",
             return_value=scheme_source_monitor.FetchResult("initial-hash", 200, ""),
-        ), patch(
-            "backend.scheme_source_monitor.scan_registered_sources",
-            return_value={"checked": 0, "candidates": 0, "errors": 0, "items": []},
         ):
-            initial = self.client.post(
-                "/api/v1/admin/schemes/check-sources",
-                headers=admin_headers,
-            )
-        self.assertEqual(initial.status_code, 200)
-        self.assertGreater(initial.json()["checked"], 0)
-        self.assertEqual(initial.json()["changed"], 0)
+            initial = scheme_source_monitor.check_sources()
+        self.assertGreater(initial["checked"], 0)
+        self.assertEqual(initial["changed"], 0)
 
         with patch(
             "backend.scheme_source_monitor._fetch_source",
             return_value=scheme_source_monitor.FetchResult("updated-hash", 200, ""),
-        ), patch(
-            "backend.scheme_source_monitor.scan_registered_sources",
-            return_value={"checked": 0, "candidates": 0, "errors": 0, "items": []},
         ):
-            changed = self.client.post(
-                "/api/v1/admin/schemes/check-sources",
-                headers=admin_headers,
-            )
-        self.assertGreater(changed.json()["changed"], 0)
+            changed = scheme_source_monitor.check_sources()
+        self.assertGreater(changed["changed"], 0)
         source_checks = self.client.get(
             "/api/v1/admin/schemes/source-checks",
             headers=admin_headers,
@@ -203,6 +205,42 @@ class PahunchApiTests(unittest.TestCase):
             if item["scheme_id"] == "pm-kisan"
         )
         self.assertTrue(pm_kisan["changed"])
+
+        scan_started = threading.Event()
+        finish_scan = threading.Event()
+
+        def delayed_scan(*, force):
+            scan_started.set()
+            if not finish_scan.wait(5):
+                raise TimeoutError("Test scan release timed out")
+            return {"checked": 2, "candidates": 1, "errors": 1, "items": []}
+
+        with patch(
+            "backend.scheme_source_monitor.scan_registered_sources",
+            side_effect=delayed_scan,
+        ):
+            try:
+                request_started_at = time.monotonic()
+                started = self.client.post(
+                    "/api/v1/admin/schemes/check-sources",
+                    headers=admin_headers,
+                )
+                self.assertEqual(started.status_code, 200)
+                self.assertLess(time.monotonic() - request_started_at, 2)
+                self.assertTrue(scan_started.wait(1))
+                running = self.client.get(
+                    f"/api/v1/admin/schemes/check-sources/{started.json()['id']}",
+                    headers=admin_headers,
+                )
+                self.assertEqual(running.json()["status"], "running")
+                finish_scan.set()
+                scan_result = wait_for_scan(started)
+            finally:
+                finish_scan.set()
+        self.assertEqual(scan_result["status"], "completed")
+        self.assertEqual(scan_result["checked"], 2)
+        self.assertEqual(scan_result["candidates"], 1)
+        self.assertEqual(scan_result["errors"], 1)
 
         approved = self.client.post(
             "/api/v1/admin/schemes/pm-kisan/review",
@@ -529,6 +567,42 @@ class PahunchApiTests(unittest.TestCase):
                 db.execute("DELETE FROM scheme_sources WHERE id = ?", (legacy_rss_id,))
         with main.connect_db() as db:
             db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
+
+    def test_sukanya_source_migrates_from_india_post_homepage(self):
+        old_url = "https://www.indiapost.gov.in/"
+        replacement_url = main.SUKANYA_SOURCE_URL
+        with main.connect_db() as db:
+            source = db.execute(
+                """SELECT id FROM scheme_sources
+                WHERE name = 'Scheme source: Sukanya Samriddhi Yojana'
+                AND source_url = ?""",
+                (replacement_url,),
+            ).fetchone()
+            self.assertIsNotNone(source)
+            db.execute(
+                """UPDATE scheme_sources SET source_url = ?, last_error = 'oversized'
+                WHERE id = ?""",
+                (old_url, source["id"]),
+            )
+            db.execute(
+                "UPDATE schemes SET source_url = ? WHERE id = 'sukanya-samriddhi'",
+                (old_url,),
+            )
+
+        main.initialize_database()
+
+        with main.connect_db() as db:
+            scheme = db.execute(
+                "SELECT source_url FROM schemes WHERE id = 'sukanya-samriddhi'"
+            ).fetchone()
+            source = db.execute(
+                "SELECT source_url, active, last_error FROM scheme_sources WHERE id = ?",
+                (source["id"],),
+            ).fetchone()
+        self.assertEqual(scheme["source_url"], replacement_url)
+        self.assertEqual(source["source_url"], replacement_url)
+        self.assertEqual(source["active"], 1)
+        self.assertEqual(source["last_error"], "")
 
     def test_web_scrape_source_is_admin_only_and_restricts_hosts(self):
         forbidden = self.client.post(
