@@ -463,6 +463,10 @@ def seed_initial_scheme_sources(db: DatabaseConnection) -> None:
                 SCHEME_SOURCE_DEFAULT_INTERVAL_HOURS,
             ),
         )
+    db.execute(
+        """UPDATE scheme_sources SET active = 0, updated_at = CURRENT_TIMESTAMP
+        WHERE LOWER(source_type) = 'rss' AND active = 1"""
+    )
 
 
 def initialize_database() -> None:

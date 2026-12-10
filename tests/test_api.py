@@ -275,6 +275,42 @@ class PahunchApiTests(unittest.TestCase):
         self.assertIn("Source redirect rejected", blocked_redirect.error)
         self.assertNotIn("/private", requested_paths)
 
+    def test_scheme_source_monitor_accepts_empty_successful_robots_response(self):
+        def responder(request):
+            if request.url.path == "/robots.txt":
+                return httpx.Response(204)
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                content=b"<html><title>Scheme directory</title></html>",
+            )
+
+        client_class = httpx.Client
+        transport = httpx.MockTransport(responder)
+
+        def client_factory(*args, **kwargs):
+            kwargs["transport"] = transport
+            return client_class(*args, **kwargs)
+
+        with (
+            patch(
+                "backend.scheme_source_monitor.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("8.8.8.8", 443))],
+            ),
+            patch("backend.scheme_source_monitor._pace_host"),
+            patch.dict(scheme_source_monitor._robots_cache, {}, clear=True),
+            patch(
+                "backend.scheme_source_monitor.httpx.Client",
+                side_effect=client_factory,
+            ),
+        ):
+            result = scheme_source_monitor._download_source(
+                "https://pmkisan.gov.in/scheme-directory"
+            )
+
+        self.assertEqual(result.http_status, 200)
+        self.assertEqual(result.error, "")
+
     def test_structured_scheme_change_is_queued_until_admin_approval(self):
         scheme_id = "pm-kisan"
         with main.connect_db() as db:
@@ -435,6 +471,47 @@ class PahunchApiTests(unittest.TestCase):
                 (source_id,),
             ).fetchone()
         self.assertEqual(stored["active"], 0)
+        listed_sources = self.client.get(
+            "/api/v1/admin/scheme-sources",
+            headers=admin_headers,
+        )
+        self.assertNotIn(
+            source_id,
+            {item["id"] for item in listed_sources.json()["items"]},
+        )
+
+        legacy_rss_id = "legacy-rss-source"
+        try:
+            with main.connect_db() as db:
+                db.execute(
+                    """INSERT INTO scheme_sources
+                    (id, name, source_url, government_level, region_code, source_type,
+                     monitoring_interval_hours, active, reliability_status)
+                    VALUES (?, ?, ?, 'central', 'IN', 'rss', 168, 1, 'reachable')""",
+                    (
+                        legacy_rss_id,
+                        "Legacy RSS source",
+                        "https://pib.gov.in/legacy-rss.xml",
+                    ),
+                )
+            main.initialize_database()
+            listed_sources = self.client.get(
+                "/api/v1/admin/scheme-sources",
+                headers=admin_headers,
+            )
+            self.assertNotIn(
+                legacy_rss_id,
+                {item["id"] for item in listed_sources.json()["items"]},
+            )
+            with main.connect_db() as db:
+                legacy_rss = db.execute(
+                    "SELECT active FROM scheme_sources WHERE id = ?",
+                    (legacy_rss_id,),
+                ).fetchone()
+            self.assertEqual(legacy_rss["active"], 0)
+        finally:
+            with main.connect_db() as db:
+                db.execute("DELETE FROM scheme_sources WHERE id = ?", (legacy_rss_id,))
         with main.connect_db() as db:
             db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
 

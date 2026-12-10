@@ -217,14 +217,17 @@ def _robots_allowed(source_url: str, hostname: str) -> tuple[bool, str]:
 
     if response.status_code in {404, 410}:
         rules = None
-    elif response.status_code != 200:
+    elif not 200 <= response.status_code < 300:
         return False, f"robots.txt returned HTTP {response.status_code}; scan skipped"
     else:
         if len(response.content) > 256_000:
             return False, "robots.txt exceeded the 256 KB limit; scan skipped"
-        rules = RobotFileParser()
-        rules.set_url(robots_url)
-        rules.parse(response.text.splitlines())
+        if response.content:
+            rules = RobotFileParser()
+            rules.set_url(robots_url)
+            rules.parse(response.text.splitlines())
+        else:
+            rules = None
     with _robots_cache_lock:
         _robots_cache[hostname] = (now + 6 * 60 * 60, rules)
     if rules is not None and not rules.can_fetch(PAHUNCH_USER_AGENT, source_url):
@@ -406,7 +409,7 @@ def get_registered_sources() -> dict:
             department, source_type, monitoring_interval_hours, active, reliability_status,
             last_checked_at, last_successful_scan, last_discovered_update, last_error,
             etag, last_modified, retry_after, created_at, updated_at
-            FROM scheme_sources ORDER BY active DESC, name"""
+            FROM scheme_sources WHERE active = 1 ORDER BY name"""
         ).fetchall()
     items = [dict(record) for record in records]
     for item in items:
