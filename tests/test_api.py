@@ -1,17 +1,13 @@
 import json
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from backend import main
-from backend import scheme_source_monitor
 
 
 class PahunchApiTests(unittest.TestCase):
@@ -39,9 +35,6 @@ class PahunchApiTests(unittest.TestCase):
         with main.connect_db() as db:
             db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
             db.execute("UPDATE schemes SET status = 'published' WHERE is_sample_data = 1")
-            db.execute("DELETE FROM scheme_source_checks")
-            db.execute("DELETE FROM scheme_discovery_feeds")
-            db.execute("DELETE FROM schemes WHERE catalog_source IN ('official_feed', 'web_scrape')")
         response = self.client.post(
             "/api/v1/auth/login",
             json={"email": "demo@pahunch.in", "password": "Pahunch123!"},
@@ -140,488 +133,66 @@ class PahunchApiTests(unittest.TestCase):
                 db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
             main._scheme_cache.clear()
 
-    def test_scheme_source_monitor_flags_changes_for_admin_review(self):
-        blocked_host = scheme_source_monitor._fetch_source("https://example.com")
-        self.assertIn("not approved", blocked_host.error)
-        with patch.dict("os.environ", {"PAHUNCH_MYSCHEME_AUTHORIZED": ""}):
-            with self.assertRaisesRegex(ValueError, "written authorization"):
-                scheme_source_monitor._validate_source_url(
-                    "https://www.myscheme.gov.in/schemes"
-                )
-        with patch(
-            "backend.scheme_source_monitor.socket.getaddrinfo",
-            return_value=[(2, 1, 6, "", ("127.0.0.1", 443))],
-        ):
-            blocked_address = scheme_source_monitor._fetch_source("https://pmkisan.gov.in")
-        self.assertIn("non-public", blocked_address.error)
 
-        forbidden = self.client.post(
-            "/api/v1/admin/schemes/check-sources",
-            headers=self.headers,
-        )
-        self.assertEqual(forbidden.status_code, 403)
-
+    def test_bundled_kaggle_dataset_is_seeded_as_drafts_and_paginated(self):
         with main.connect_db() as db:
-            db.execute("UPDATE users SET role = 'admin' WHERE email = ?", ("demo@pahunch.in",))
-        login = self.client.post(
-            "/api/v1/auth/login",
-            json={"email": "demo@pahunch.in", "password": "Pahunch123!"},
-        )
-        admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-
-        def wait_for_scan(started):
-            run_id = started.json()["id"]
-            for _ in range(100):
-                result = self.client.get(
-                    f"/api/v1/admin/schemes/check-sources/{run_id}",
-                    headers=admin_headers,
-                )
-                self.assertEqual(result.status_code, 200)
-                if result.json()["status"] != "running":
-                    return result.json()
-                time.sleep(0.01)
-            self.fail("Background source scan did not finish")
-
-        with patch(
-            "backend.scheme_source_monitor._fetch_source",
-            return_value=scheme_source_monitor.FetchResult("initial-hash", 200, ""),
-        ):
-            initial = scheme_source_monitor.check_sources()
-        self.assertGreater(initial["checked"], 0)
-        self.assertEqual(initial["changed"], 0)
-
-        with patch(
-            "backend.scheme_source_monitor._fetch_source",
-            return_value=scheme_source_monitor.FetchResult("updated-hash", 200, ""),
-        ):
-            changed = scheme_source_monitor.check_sources()
-        self.assertGreater(changed["changed"], 0)
-        source_checks = self.client.get(
-            "/api/v1/admin/schemes/source-checks",
-            headers=admin_headers,
-        )
-        pm_kisan = next(
-            item for item in source_checks.json()["items"]
-            if item["scheme_id"] == "pm-kisan"
-        )
-        self.assertTrue(pm_kisan["changed"])
-
-        scan_started = threading.Event()
-        finish_scan = threading.Event()
-
-        def delayed_scan(*, force):
-            scan_started.set()
-            if not finish_scan.wait(5):
-                raise TimeoutError("Test scan release timed out")
-            return {"checked": 2, "candidates": 1, "errors": 1, "items": []}
-
-        with patch(
-            "backend.scheme_source_monitor.scan_registered_sources",
-            side_effect=delayed_scan,
-        ):
-            try:
-                request_started_at = time.monotonic()
-                started = self.client.post(
-                    "/api/v1/admin/schemes/check-sources",
-                    headers=admin_headers,
-                )
-                self.assertEqual(started.status_code, 200)
-                self.assertLess(time.monotonic() - request_started_at, 2)
-                self.assertTrue(scan_started.wait(1))
-                running = self.client.get(
-                    f"/api/v1/admin/schemes/check-sources/{started.json()['id']}",
-                    headers=admin_headers,
-                )
-                self.assertEqual(running.json()["status"], "running")
-                finish_scan.set()
-                scan_result = wait_for_scan(started)
-            finally:
-                finish_scan.set()
-        self.assertEqual(scan_result["status"], "completed")
-        self.assertEqual(scan_result["checked"], 2)
-        self.assertEqual(scan_result["candidates"], 1)
-        self.assertEqual(scan_result["errors"], 1)
-
-        approved = self.client.post(
-            "/api/v1/admin/schemes/pm-kisan/review",
-            headers=admin_headers,
-            json={"action": "publish", "notes": "Official source reviewed"},
-        )
-        self.assertEqual(approved.status_code, 200)
-        refreshed_checks = self.client.get(
-            "/api/v1/admin/schemes/source-checks",
-            headers=admin_headers,
-        )
-        pm_kisan = next(
-            item for item in refreshed_checks.json()["items"]
-            if item["scheme_id"] == "pm-kisan"
-        )
-        self.assertFalse(pm_kisan["changed"])
-
-    def test_scheme_source_monitor_follows_safe_redirects_and_rejects_unapproved_hosts(self):
-        requested_paths = []
-
-        def responder(request):
-            requested_paths.append(request.url.path)
-            if request.url.path == "/robots.txt":
-                return httpx.Response(302, headers={"Location": "/crawler-rules.txt"})
-            if request.url.path == "/crawler-rules.txt":
-                return httpx.Response(
-                    200,
-                    headers={"Content-Type": "text/plain"},
-                    text="User-agent: *\nAllow: /\n",
-                )
-            if request.url.path == "/catalog":
-                return httpx.Response(302, headers={"Location": "/scheme-directory"})
-            if request.url.path == "/scheme-directory":
-                return httpx.Response(
-                    200,
-                    headers={"Content-Type": "text/html"},
-                    text="<html><title>Scheme directory</title></html>",
-                )
-            if request.url.path == "/blocked":
-                return httpx.Response(
-                    302,
-                    headers={"Location": "https://example.com/private"},
-                )
-            return httpx.Response(404)
-
-        client_class = httpx.Client
-        transport = httpx.MockTransport(responder)
-
-        def client_factory(*args, **kwargs):
-            kwargs["transport"] = transport
-            return client_class(*args, **kwargs)
-
-        with (
-            patch(
-                "backend.scheme_source_monitor.socket.getaddrinfo",
-                return_value=[(2, 1, 6, "", ("8.8.8.8", 443))],
-            ),
-            patch("backend.scheme_source_monitor._pace_host"),
-            patch.dict(scheme_source_monitor._robots_cache, {}, clear=True),
-            patch(
-                "backend.scheme_source_monitor.httpx.Client",
-                side_effect=client_factory,
-            ),
-        ):
-            fetched = scheme_source_monitor._download_source(
-                "https://pmkisan.gov.in/catalog"
-            )
-            blocked_redirect = scheme_source_monitor._download_source(
-                "https://pmkisan.gov.in/blocked"
-            )
-
-        self.assertEqual(fetched.http_status, 200)
-        self.assertEqual(fetched.final_url, "https://pmkisan.gov.in/scheme-directory")
-        self.assertEqual(fetched.content_type, "text/html")
-        self.assertIn("Source redirect rejected", blocked_redirect.error)
-        self.assertNotIn("/private", requested_paths)
-
-    def test_scheme_source_monitor_accepts_empty_successful_robots_response(self):
-        def responder(request):
-            if request.url.path == "/robots.txt":
-                return httpx.Response(204)
-            return httpx.Response(
-                200,
-                headers={"Content-Type": "text/html"},
-                content=b"<html><title>Scheme directory</title></html>",
-            )
-
-        client_class = httpx.Client
-        transport = httpx.MockTransport(responder)
-
-        def client_factory(*args, **kwargs):
-            kwargs["transport"] = transport
-            return client_class(*args, **kwargs)
-
-        with (
-            patch(
-                "backend.scheme_source_monitor.socket.getaddrinfo",
-                return_value=[(2, 1, 6, "", ("8.8.8.8", 443))],
-            ),
-            patch("backend.scheme_source_monitor._pace_host"),
-            patch.dict(scheme_source_monitor._robots_cache, {}, clear=True),
-            patch(
-                "backend.scheme_source_monitor.httpx.Client",
-                side_effect=client_factory,
-            ),
-        ):
-            result = scheme_source_monitor._download_source(
-                "https://pmkisan.gov.in/scheme-directory"
-            )
-
-        self.assertEqual(result.http_status, 200)
-        self.assertEqual(result.error, "")
-
-    def test_structured_scheme_change_is_queued_until_admin_approval(self):
-        scheme_id = "pm-kisan"
-        with main.connect_db() as db:
-            db.execute("UPDATE users SET role = 'admin' WHERE email = ?", ("demo@pahunch.in",))
-            original = db.execute(
-                "SELECT summary, source_url FROM schemes WHERE id = ?",
-                (scheme_id,),
+            stats = db.execute(
+                """SELECT COUNT(*) AS total,
+                SUM(CASE WHEN status = 'draft' THEN 1 ELSE 0 END) AS drafts,
+                SUM(CASE WHEN source_url LIKE 'https://%' THEN 1 ELSE 0 END) AS https_refs,
+                SUM(CASE WHEN last_verified_at = '' THEN 1 ELSE 0 END) AS unverified
+                FROM schemes WHERE catalog_source = 'dataset_import'"""
             ).fetchone()
-            source = db.execute(
-                "SELECT id FROM scheme_sources WHERE source_url = ?",
-                (original["source_url"],),
+            sample = db.execute(
+                """SELECT id, name, source_url, min_age, max_income, approval_notes
+                FROM schemes WHERE catalog_source = 'dataset_import' ORDER BY id LIMIT 1"""
             ).fetchone()
-        login = self.client.post(
-            "/api/v1/auth/login",
-            json={"email": "demo@pahunch.in", "password": "Pahunch123!"},
-        )
-        admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-        candidate = None
-        revised_summary = "Updated official programme information verified from its source page."
+            self.assertEqual(stats["total"], 3439)
+            self.assertEqual(stats["drafts"], stats["total"])
+            self.assertEqual(stats["https_refs"], stats["total"])
+            self.assertEqual(stats["unverified"], stats["total"])
+            self.assertIsNone(sample["min_age"])
+            self.assertIsNone(sample["max_income"])
+            self.assertIn("Kaggle snapshot", sample["approval_notes"])
+
+            original_name = sample["name"]
+            db.execute("UPDATE schemes SET name = ? WHERE id = ?", ("Locally edited scheme", sample["id"]))
+            main.seed_kaggle_scheme_dataset(db)
+            preserved = db.execute("SELECT name FROM schemes WHERE id = ?", (sample["id"],)).fetchone()
+            self.assertEqual(preserved["name"], "Locally edited scheme")
+            db.execute("UPDATE schemes SET name = ? WHERE id = ?", (original_name, sample["id"]))
+            db.execute("UPDATE users SET role = 'admin' WHERE email = ?", ("demo@pahunch.in",))
+
         try:
-            document = scheme_source_monitor.SourceDocument(
-                original["source_url"],
-                "PM-KISAN",
-                revised_summary,
+            login = self.client.post(
+                "/api/v1/auth/login",
+                json={"email": "demo@pahunch.in", "password": "Pahunch123!"},
             )
-            candidate = scheme_source_monitor._persist_discovery_candidate(
-                {
-                    "id": source["id"],
-                    "name": "PM-KISAN official page",
-                    "source_type": "webpage",
-                    "government_level": "central",
-                    "region_code": "IN",
-                    "state": "",
-                    "district": "",
-                },
-                document,
-                extracted_data={
-                    "scheme_name": "PM-KISAN",
-                    "description": revised_summary,
-                    "source_url": original["source_url"],
-                },
-                evidence={"quotes": [{"field_name": "description", "quote": revised_summary}]},
-                confidence=1.0,
-                scheme_values={"summary": revised_summary},
-            )
-            self.assertIsNotNone(candidate)
-            queued = self.client.get(
-                "/api/v1/admin/scheme-discovery-candidates",
+            admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            page_one = self.client.get(
+                "/api/v1/admin/schemes?page=1&page_size=100",
                 headers=admin_headers,
-            ).json()["items"]
-            change = next(item for item in queued if item["id"] == candidate)
-            self.assertEqual(change["candidate_type"], "scheme_update")
-            self.assertEqual(change["previous_data"]["summary"], original["summary"])
-            self.assertEqual(change["changed_fields"], ["summary"])
-            self.assertEqual(
-                self.client.get(
-                    "/api/v1/schemes/pm-kisan",
-                    headers=admin_headers,
-                ).json()["summary"],
-                original["summary"],
             )
-
-            approved = self.client.post(
-                f"/api/v1/admin/scheme-discovery-candidates/{candidate}/review",
+            page_two = self.client.get(
+                "/api/v1/admin/schemes?page=2&page_size=100",
                 headers=admin_headers,
-                json={"action": "approve", "notes": "Confirmed against official source."},
             )
-            self.assertEqual(approved.status_code, 200, approved.text)
-            with main.connect_db() as db:
-                updated = db.execute(
-                    "SELECT summary FROM schemes WHERE id = ?",
-                    (scheme_id,),
-                ).fetchone()
-                decision = db.execute(
-                    "SELECT decision FROM scheme_change_logs WHERE candidate_id = ?",
-                    (candidate,),
-                ).fetchone()
-            self.assertEqual(updated["summary"], revised_summary)
-            self.assertEqual(decision["decision"], "approved")
+            self.assertEqual(page_one.status_code, 200)
+            self.assertEqual(page_two.status_code, 200)
+            self.assertEqual(page_one.json()["page"], 1)
+            self.assertGreater(page_one.json()["total"], 100)
+            self.assertEqual(len(page_one.json()["items"]), 100)
+            self.assertEqual(len(page_two.json()["items"]), 100)
+            self.assertTrue(
+                {item["id"] for item in page_one.json()["items"]}.isdisjoint(
+                    {item["id"] for item in page_two.json()["items"]}
+                )
+            )
         finally:
             with main.connect_db() as db:
-                if candidate:
-                    db.execute("DELETE FROM scheme_approval_history WHERE candidate_id = ?", (candidate,))
-                    db.execute("DELETE FROM scheme_change_logs WHERE candidate_id = ?", (candidate,))
-                    db.execute("DELETE FROM scheme_discovery_candidates WHERE id = ?", (candidate,))
-                db.execute("UPDATE schemes SET summary = ? WHERE id = ?", (original["summary"], scheme_id))
                 db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
-            main._scheme_cache.clear()
 
-    def test_source_registry_is_admin_only_regional_and_soft_deletable(self):
-        with main.connect_db() as db:
-            seeded_service_portal = db.execute(
-                "SELECT source_url FROM scheme_sources WHERE id = ?",
-                ("india-services",),
-            ).fetchone()
-        self.assertIsNotNone(seeded_service_portal)
-        self.assertEqual(
-            seeded_service_portal["source_url"],
-            "https://services.india.gov.in/",
-        )
-        forbidden = self.client.get("/api/v1/admin/scheme-sources", headers=self.headers)
-        self.assertEqual(forbidden.status_code, 403)
-        with main.connect_db() as db:
-            db.execute("UPDATE users SET role = 'admin' WHERE email = ?", ("demo@pahunch.in",))
-        login = self.client.post(
-            "/api/v1/auth/login",
-            json={"email": "demo@pahunch.in", "password": "Pahunch123!"},
-        )
-        admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-        regions = self.client.get("/api/v1/admin/scheme-regions", headers=admin_headers)
-        self.assertEqual(regions.status_code, 200)
-        self.assertEqual(regions.json()["total"], 36)
-        self.assertEqual(
-            sum(region["region_type"] == "state" for region in regions.json()["items"]),
-            28,
-        )
-        self.assertEqual(
-            sum(region["region_type"] == "ut" for region in regions.json()["items"]),
-            8,
-        )
 
-        payload = {
-            "name": "Punjab department portal",
-            "source_url": "https://department.gov.in/schemes",
-            "government_level": "state",
-            "region_code": "IN-PB",
-            "state": "Punjab",
-            "district": "",
-            "department": "Test department",
-            "source_type": "webpage",
-            "monitoring_interval_hours": 48,
-            "active": True,
-        }
-        with patch(
-            "backend.scheme_source_monitor.socket.getaddrinfo",
-            return_value=[(2, 1, 6, "", ("8.8.8.8", 443))],
-        ):
-            created = self.client.post(
-                "/api/v1/admin/scheme-sources",
-                headers=admin_headers,
-                json=payload,
-            )
-        self.assertEqual(created.status_code, 201)
-        self.assertEqual(created.json()["region_code"], "IN-PB")
-        source_id = created.json()["id"]
-        duplicate = self.client.post(
-            "/api/v1/admin/scheme-sources",
-            headers=admin_headers,
-            json=payload,
-        )
-        self.assertEqual(duplicate.status_code, 409)
-        changed = self.client.put(
-            f"/api/v1/admin/scheme-sources/{source_id}",
-            headers=admin_headers,
-            json={**payload, "monitoring_interval_hours": 72},
-        )
-        self.assertEqual(changed.status_code, 200)
-        self.assertEqual(changed.json()["monitoring_interval_hours"], 72)
-        disabled = self.client.delete(
-            f"/api/v1/admin/scheme-sources/{source_id}",
-            headers=admin_headers,
-        )
-        self.assertEqual(disabled.status_code, 200)
-        self.assertEqual(disabled.json()["status"], "inactive")
-        with main.connect_db() as db:
-            stored = db.execute(
-                "SELECT active FROM scheme_sources WHERE id = ?",
-                (source_id,),
-            ).fetchone()
-        self.assertEqual(stored["active"], 0)
-        listed_sources = self.client.get(
-            "/api/v1/admin/scheme-sources",
-            headers=admin_headers,
-        )
-        self.assertNotIn(
-            source_id,
-            {item["id"] for item in listed_sources.json()["items"]},
-        )
-
-        legacy_rss_id = "legacy-rss-source"
-        try:
-            with main.connect_db() as db:
-                db.execute(
-                    """INSERT INTO scheme_sources
-                    (id, name, source_url, government_level, region_code, source_type,
-                     monitoring_interval_hours, active, reliability_status)
-                    VALUES (?, ?, ?, 'central', 'IN', 'rss', 168, 1, 'reachable')""",
-                    (
-                        legacy_rss_id,
-                        "Legacy RSS source",
-                        "https://pib.gov.in/legacy-rss.xml",
-                    ),
-                )
-            main.initialize_database()
-            listed_sources = self.client.get(
-                "/api/v1/admin/scheme-sources",
-                headers=admin_headers,
-            )
-            self.assertNotIn(
-                legacy_rss_id,
-                {item["id"] for item in listed_sources.json()["items"]},
-            )
-            with main.connect_db() as db:
-                legacy_rss = db.execute(
-                    "SELECT active FROM scheme_sources WHERE id = ?",
-                    (legacy_rss_id,),
-                ).fetchone()
-            self.assertEqual(legacy_rss["active"], 0)
-        finally:
-            with main.connect_db() as db:
-                db.execute("DELETE FROM scheme_sources WHERE id = ?", (legacy_rss_id,))
-        with main.connect_db() as db:
-            db.execute("UPDATE users SET role = 'citizen' WHERE email = ?", ("demo@pahunch.in",))
-
-    def test_sukanya_source_migrates_from_india_post_homepage(self):
-        old_url = "https://www.indiapost.gov.in/"
-        replacement_url = main.SUKANYA_SOURCE_URL
-        with main.connect_db() as db:
-            source = db.execute(
-                """SELECT id FROM scheme_sources
-                WHERE name = 'Scheme source: Sukanya Samriddhi Yojana'
-                AND source_url = ?""",
-                (replacement_url,),
-            ).fetchone()
-            self.assertIsNotNone(source)
-            db.execute(
-                """UPDATE scheme_sources SET source_url = ?, last_error = 'oversized'
-                WHERE id = ?""",
-                (old_url, source["id"]),
-            )
-            db.execute(
-                "UPDATE schemes SET source_url = ? WHERE id = 'sukanya-samriddhi'",
-                (old_url,),
-            )
-
-        main.initialize_database()
-
-        with main.connect_db() as db:
-            scheme = db.execute(
-                "SELECT source_url FROM schemes WHERE id = 'sukanya-samriddhi'"
-            ).fetchone()
-            source = db.execute(
-                "SELECT source_url, active, last_error FROM scheme_sources WHERE id = ?",
-                (source["id"],),
-            ).fetchone()
-        self.assertEqual(scheme["source_url"], replacement_url)
-        self.assertEqual(source["source_url"], replacement_url)
-        self.assertEqual(source["active"], 1)
-        self.assertEqual(source["last_error"], "")
-
-    def test_web_scrape_source_is_admin_only_and_restricts_hosts(self):
-        forbidden = self.client.post(
-            "/api/v1/admin/scheme-sources",
-            headers=self.headers,
-            json={
-                "name": "Test scheme directory",
-                "source_url": "http://department.gov.in/schemes",
-                "government_level": "central",
-                "region_code": "IN",
-                "state": "",
-                "district": "",
-                "department": "Test",
-                "source_type": "webpage",
-                "monitoring_interval_hours": 168,
-                "active": True,
-            },
-        )
-        self.assertEqual(forbidden.status_code, 403)
 
     def test_admin_can_approve_volunteer_without_email_verification(self):
         with main.connect_db() as db:
@@ -1085,29 +656,6 @@ class PahunchApiTests(unittest.TestCase):
                 )
             main._scheme_cache.clear()
 
-    def test_registered_source_scheduler_uses_source_interval(self):
-        class StopAfterCycle:
-            def __init__(self):
-                self.intervals = []
-
-            def wait(self, interval):
-                self.intervals.append(interval)
-                return len(self.intervals) > 1
-
-            def is_set(self):
-                return False
-
-        source_stop = StopAfterCycle()
-        with (
-            patch.object(main, "_scheme_monitor_stop", source_stop),
-            patch.object(main, "SCHEME_SOURCE_CHECK_INTERVAL_HOURS", 1),
-            patch(
-                "backend.scheme_source_monitor.check_sources",
-                return_value={"checked": 0, "changed": 0, "errors": 0},
-            ),
-        ):
-            main._run_scheme_source_monitor()
-        self.assertEqual(source_stop.intervals, [60, 3600])
 
     def test_national_catalog_is_seeded_idempotently_as_review_drafts(self):
         catalog = json.loads((main.BASE_DIR / "national_schemes.json").read_text(encoding="utf-8"))

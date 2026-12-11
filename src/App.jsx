@@ -1168,46 +1168,27 @@ function Assistant({ token, onClose, language = 'en', schemes = [], canRequestVo
 
 function schemeSourceBadge(scheme, language) {
   if (scheme.catalog_source === 'national_catalog') {
-    return { label: tr('National catalog', language), tone: '#e0f2fe', text: '#0f172a', border: '#93c5fd' }
+    return { label: tr('Curated catalogue', language), tone: '#e0f2fe', text: '#0f172a', border: '#93c5fd' }
   }
   if (scheme.catalog_source === 'dataset_import') {
-    return { label: tr('Dataset import', language), tone: '#f3e8ff', text: '#581c87', border: '#d8b4fe' }
-  }
-  if (scheme.catalog_source === 'web_scrape') {
-    return { label: tr('Web-discovered', language), tone: '#eff6ff', text: '#1d4ed8', border: '#bfdbfe' }
+    return { label: tr('Kaggle dataset · review required', language), tone: '#f3e8ff', text: '#581c87', border: '#d8b4fe' }
   }
   return { label: tr('Manual entry', language), tone: '#ecfdf5', text: '#14532d', border: '#86efac' }
 }
 
-function schemeSourceIssue(error, language) {
-  if (/robots\.txt disallows/i.test(error || '')) {
-    return tr('This site disallows automated scanning. Keep it inactive and use another official source.', language)
-  }
-  if (/robots\.txt returned HTTP 204/i.test(error || '')) {
-    return tr('The site returned an empty robots.txt response. Update Pahunch to the latest deployment and scan again.', language)
-  }
-  if (/robots\.txt returned HTTP/i.test(error || '')) {
-    return tr('The site did not provide usable crawler instructions. Pahunch skipped it.', language)
-  }
-  if (/Could not retrieve robots\.txt/i.test(error || '')) {
-    return tr('Pahunch could not reach this site’s crawler instructions. Try again later or use another official page.', language)
-  }
-  if (/exceeded the 1 MB limit/i.test(error || '')) {
-    return tr('This page is too large to scan. Register a smaller official scheme page or document.', language)
-  }
-  if (/no extractable text/i.test(error || '')) {
-    return tr('This document has no selectable text. Use an HTML page or text-based PDF.', language)
-  }
-  if (/PAHUNCH_GEMINI_API_KEY/i.test(error || '')) {
-    return tr('Page retrieval works. Add PAHUNCH_GEMINI_API_KEY in Render → pahunch service → Environment, save, then scan again.', language)
-  }
-  if (/ConnectTimeout|ConnectError|timed out/i.test(error || '')) {
-    return tr('The site did not respond. Try again later or choose another official page.', language)
-  }
-  return tr('Pahunch could not scan this source. Open the technical detail for more information.', language)
+
+
+function SchemePagination({ page, total, pageSize = 100, onChange, language = 'en' }) {
+  const pages = Math.max(1, Math.ceil(total / pageSize))
+  if (pages <= 1) return null
+  return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.75rem', padding: '0.8rem' }}>
+    <button className="button button-outline" type="button" disabled={page <= 1} onClick={() => onChange(page - 1)}>{tr('Previous', language)}</button>
+    <span>{tr('Page', language)} {page} {tr('of', language)} {pages}</span>
+    <button className="button button-outline" type="button" disabled={page >= pages} onClick={() => onChange(page + 1)}>{tr('Next', language)}</button>
+  </div>
 }
 
-function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], registeredSources = [], onCreated, onImported, onSourceChecked, onSourcesChanged, onDeleted, language = 'en' }) {
+function AdminConsole({ token, schemes, profiles, auditLogs, schemePage, totalSchemes, schemeStatusCounts, onPageChange, onCreated, onImported, onDeleted, language = 'en' }) {
   const [adminSection, setAdminSection] = useState('catalog')
   const [formOpen, setFormOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
@@ -1215,13 +1196,19 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
   const [importFileName, setImportFileName] = useState('')
   const [importing, setImporting] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [checkingSources, setCheckingSources] = useState(false)
-  const [addingSource, setAddingSource] = useState(false)
-  const [sourceName, setSourceName] = useState('')
-  const [sourceUrl, setSourceUrl] = useState('')
-  const [sourceType, setSourceType] = useState('webpage')
-  const [sourceLevel, setSourceLevel] = useState('central')
-  const [sourceState, setSourceState] = useState('')
+
+
+
+
+
+
+
+
+
+
+
+
+
   const [error, setError] = useState('')
   const [editingId, setEditingId] = useState(null)
 
@@ -1237,6 +1224,7 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
       document.querySelector('.admin-scheme-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }
   }, [editingId, formOpen])
+
   const text = english => tr(english, language)
   function set(key, value) { setForm(current => ({ ...current, [key]: value })) }
   async function selectDataset(event) {
@@ -1282,88 +1270,11 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
       setImporting(false)
     }
   }
-  async function checkOfficialSources() {
-    setCheckingSources(true)
-    setError('')
-    try {
-      const started = await request('/admin/schemes/check-sources', { method: 'POST' }, token)
-      const deadline = Date.now() + 15 * 60 * 1000
-      let result = started
-      while (result.status === 'running' && Date.now() < deadline) {
-        await new Promise(resolve => window.setTimeout(resolve, 3000))
-        result = await request(`/admin/schemes/check-sources/${encodeURIComponent(started.id)}`, {}, token)
-      }
-      if (result.status === 'running') {
-        throw new Error(text('The scan is still running. Wait a little and check this page again.', 'जाँच अभी चल रही है। थोड़ी देर बाद इस पृष्ठ को फिर देखें।'))
-      }
-      if (result.status !== 'completed') {
-        throw new Error(result.error || text('The source scan failed. Check the service logs and try again.', 'स्रोत जाँच विफल हुई। सेवा लॉग देखें और फिर प्रयास करें।'))
-      }
-      onSourceChecked?.(result)
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setCheckingSources(false)
-    }
-  }
-  async function addSchemeSource(event) {
-    event.preventDefault()
-    setAddingSource(true)
-    setError('')
-    try {
-      const source = await request('/admin/scheme-sources', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: sourceName,
-          source_url: sourceUrl,
-          source_type: sourceType,
-          government_level: sourceLevel,
-          region_code: sourceLevel === 'central' ? 'IN' : sourceState ? (indianStates.find(state => state === sourceState) ? sourceState : 'IN') : 'IN',
-          state: sourceState,
-          district: '',
-          department: '',
-          monitoring_interval_hours: 168,
-          active: true,
-        }),
-      }, token)
-      setSourceName('')
-      setSourceUrl('')
-      setSourceType('webpage')
-      setSourceLevel('central')
-      setSourceState('')
-      onSourcesChanged?.([...registeredSources, source])
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setAddingSource(false)
-    }
-  }
-  async function removeSchemeSource(source) {
-    if (!window.confirm(text('Stop monitoring this source? Scan history and draft candidates will be kept.', 'इस स्रोत की निगरानी रोकें? स्कैन इतिहास और प्रारूप सुरक्षित रहेंगे।'))) return
-    setError('')
-    try {
-      await request(`/admin/scheme-sources/${encodeURIComponent(source.id)}`, { method: 'DELETE' }, token)
-      onSourcesChanged?.(registeredSources.filter(item => item.id !== source.id))
-    } catch (err) {
-      setError(err.message)
-    }
-  }
-  function renderSourceRows(sources) {
-    return sources.map(source => {
-      const status = source.last_error ? 'attention' : source.last_checked_at ? 'ready' : 'pending'
-      return <article className={`source-registry-item source-registry-${status}`} key={source.id}>
-        <div className="source-registry-main">
-          <div className="source-registry-title"><strong>{source.name}</strong><span className={`source-health-tag source-health-${status}`}>{text(status === 'attention' ? 'Needs attention' : status === 'ready' ? 'Checked' : 'Not scanned', status === 'attention' ? 'ध्यान दें' : status === 'ready' ? 'जाँचा गया' : 'जाँच नहीं हुई')}</span></div>
-          <small>{source.source_type} · {source.state || text('National', 'राष्ट्रीय')} · {source.last_checked_at ? `${text('Last scanned', 'अंतिम जाँच')}: ${new Date(source.last_checked_at).toLocaleString(({ en: 'en-IN', hi: 'hi-IN', pa: 'pa-IN' })[language] || 'en-IN')}` : text('Waiting for first scan', 'पहली जाँच की प्रतीक्षा')}</small>
-          {source.last_error && <details className="source-issue-details">
-            <summary>{schemeSourceIssue(source.last_error, language)}</summary>
-            <small>{text('Technical detail', 'तकनीकी विवरण')}: {source.last_error}</small>
-          </details>}
-        </div>
-        <span className="discovery-feed-actions"><a href={source.source_url} target="_blank" rel="noopener noreferrer" aria-label={text(`Open ${source.name}`, `${source.name} खोलें`)}><ExternalLink size={15} /></a><button type="button" className="icon-button admin-delete" aria-label={text(`Stop monitoring ${source.name}`, `${source.name} की निगरानी रोकें`)} onClick={() => removeSchemeSource(source)}><Trash2 size={15} /></button></span>
-      </article>
-    })
-  }
+
+
+
+
+
   function editScheme(scheme) {
     setEditingId(scheme.id)
     setForm({
@@ -1436,18 +1347,9 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
     rejected: { label: text('Rejected', 'अस्वीकृत'), color: '#ef4444' },
     inactive: { label: text('Inactive', 'अक्रिय'), color: '#6b7280' },
   }
-  const schemeCounts = {
-    draft: schemes.filter(s => s.status === 'draft').length,
-    published: schemes.filter(s => s.status === 'published').length,
-    rejected: schemes.filter(s => s.status === 'rejected').length,
-    inactive: schemes.filter(s => s.status === 'inactive').length,
-  }
+  const schemeCounts = schemeStatusCounts || {}
   const queue = schemes.filter(scheme => ['draft', 'rejected', 'inactive'].includes(scheme.status))
-  const lastSourceCheckAt = sourceChecks
-    .map(item => item.last_checked_at)
-    .filter(Boolean)
-    .sort()
-    .at(-1)
+
   return (
     <section className="admin-console">
       <div className="admin-metrics" aria-label="Admin summary metrics">
@@ -1461,16 +1363,14 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
         </div>
         <div className="admin-metric admin-metric-slate">
           <span>{text('Queue', 'कतार')}</span>
-          <strong>{queue.length}</strong>
+          <strong>{(schemeCounts.draft || 0) + (schemeCounts.rejected || 0) + (schemeCounts.inactive || 0)}</strong>
         </div>
       </div>
       <nav className="admin-section-tabs" aria-label={text('Scheme administration sections', 'योजना प्रशासन अनुभाग')}>
         <button type="button" className={adminSection === 'catalog' ? 'active' : ''} aria-current={adminSection === 'catalog' ? 'page' : undefined} onClick={() => setAdminSection('catalog')}>
           <Landmark size={16} /> {text('Scheme catalogue', 'योजना सूची')}
         </button>
-        <button type="button" className={adminSection === 'sources' ? 'active' : ''} aria-current={adminSection === 'sources' ? 'page' : undefined} onClick={() => setAdminSection('sources')}>
-          <RefreshCw size={16} /> {text('Web scraping', 'वेब स्क्रैपिंग')} <span>{registeredSources.length}</span>
-        </button>
+
         <button type="button" className={adminSection === 'users' ? 'active' : ''} aria-current={adminSection === 'users' ? 'page' : undefined} onClick={() => setAdminSection('users')}>
           <Users size={16} /> {text('Users & activity', 'उपयोगकर्ता और गतिविधि')}
         </button>
@@ -1481,7 +1381,7 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
       </div>}
       <div className="admin-panel">
         {adminSection === 'catalog' && <>
-        <div className="admin-panel-heading admin-schemes-heading"><div><span className="eyebrow">{text('SCHEME CATALOGUE', 'योजना सूची')}</span><h2><Landmark size={19} /> {text('Manage schemes', 'योजनाएँ प्रबंधित करें')}</h2><p>{tr('Published schemes and drafts. Use the separate Review queue page to approve or reject drafts.', language)}</p></div><div className="admin-scheme-actions"><button className="button button-outline" type="button" onClick={() => { setImportOpen(value => !value); setFormOpen(false); setError('') }}>{text('Import JSON dataset', 'JSON डेटासेट आयात करें')}</button><button className="button button-primary" type="button" onClick={() => { setImportOpen(false); setEditingId(null); setForm(emptyForm); setFormOpen(value => !value); setError('') }}><Plus size={16} /> {tr('Add a scheme', language)}</button></div></div>
+        <div className="admin-panel-heading admin-schemes-heading"><div><span className="eyebrow">{text('SCHEME CATALOGUE', 'योजना सूची')}</span><h2><Landmark size={19} /> {text('Manage schemes', 'योजनाएँ प्रबंधित करें')}</h2><p>{tr('Browse the bundled September 2026 Kaggle snapshot and review every imported draft before publishing. The dataset is community-maintained, not an official government publication.', language)}</p></div><div className="admin-scheme-actions"><button className="button button-outline" type="button" onClick={() => { setImportOpen(value => !value); setFormOpen(false); setError('') }}>{text('Import JSON dataset', 'JSON डेटासेट आयात करें')}</button><button className="button button-primary" type="button" onClick={() => { setImportOpen(false); setEditingId(null); setForm(emptyForm); setFormOpen(value => !value); setError('') }}><Plus size={16} /> {tr('Add a scheme', language)}</button></div></div>
         <div className="admin-status-cards">
           {Object.entries(statusMeta).map(([status, meta]) => (
             <div className={`admin-status-card status-card-${status}`} key={status}>
@@ -1499,58 +1399,7 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
           {importFileName && <p className="admin-field-wide">{text('Ready to import', 'आयात के लिए तैयार')}: <strong>{importFileName}</strong> · {importItems.length} {text('schemes', 'योजनाएँ')}</p>}
           <div className="admin-form-actions"><button type="button" className="button button-outline" onClick={() => { setImportOpen(false); setImportItems([]); setImportFileName('') }}>{tr('Close', language)}</button><button className="button button-primary" disabled={importing || !importItems.length}>{importing ? text('Importing…', 'आयात हो रहा है…') : text('Import as drafts', 'प्रारूप के रूप में आयात करें')}</button></div>
         </form>}
-        {adminSection === 'sources' && <>
-        <section className="source-check-panel" aria-label={text('Official source checks', 'आधिकारिक स्रोत जाँच')}>
-          <div className="source-check-heading">
-            <div><strong>{text('Official-source monitoring', 'आधिकारिक स्रोत निगरानी')}</strong><p>{text('Pahunch checks approved scheme pages weekly and flags visible text changes. It never edits or publishes scheme details automatically.', 'Pahunch हर सप्ताह स्वीकृत योजना पृष्ठों की जाँच करता है और पाठ में बदलाव दिखाता है। यह विवरण अपने-आप संपादित या प्रकाशित नहीं करता।')}</p>{lastSourceCheckAt && <small className="source-check-last-run">{text('Last checked', 'अंतिम जाँच')}: {new Date(lastSourceCheckAt).toLocaleString(({ en: 'en-IN', hi: 'hi-IN', pa: 'pa-IN' })[language] || 'en-IN')}</small>}</div>
-          </div>
-          {sourceChecks.length === 0
-            ? <p className="source-check-empty">{text('No sources are available to check.', 'जाँच के लिए कोई स्रोत उपलब्ध नहीं है।')}</p>
-            : <div className="source-check-list">{sourceChecks.filter(item => item.changed || item.last_error).slice(0, 5).map(item => (
-              <div className={`source-check-item${item.last_error ? ' source-check-issue' : ' source-check-changed'}`} key={item.scheme_id}>
-                <span><strong>{item.name}</strong><small>{item.changed ? text('Page content changed; review this source.', 'पृष्ठ की सामग्री बदली है; स्रोत की समीक्षा करें।') : schemeSourceIssue(item.last_error, language)}</small>
-                  {item.last_error && <details className="source-issue-details"><summary>{text('Technical detail', 'तकनीकी विवरण')}</summary><small>{item.last_error}</small></details>}
-                </span>
-                <a href={item.source_url} target="_blank" rel="noopener noreferrer" aria-label={text(`Open source for ${item.name}`, `${item.name} का स्रोत खोलें`)}><ExternalLink size={15} /></a>
-              </div>
-            ))}
-            {!sourceChecks.some(item => item.changed || item.last_error) && <p className="source-check-empty">{sourceChecks.some(item => item.last_checked_at) ? text('No source changes or errors are flagged.', 'स्रोत में कोई बदलाव या त्रुटि नहीं है।') : text('No check has run yet. Use “Check sources now” to establish a baseline.', 'अभी कोई जाँच नहीं हुई है। प्रारंभिक जाँच के लिए “अभी स्रोत जाँचें” चुनें।')}</p>}
-            </div>}
-        </section>
-        <section className="source-check-panel" aria-label={text('Official website discovery', 'आधिकारिक वेबसाइट खोज')}>
-          <div className="source-check-heading">
-            <div><strong>{text('Official web sources', 'आधिकारिक वेब स्रोत')}</strong><p>{text('Scan registered official pages, PDFs, and sitemaps. Pahunch respects robots.txt; discovered schemes go to Review queue and are never published automatically. A scan may take a few minutes.', 'पंजीकृत आधिकारिक पृष्ठों, PDF और साइटमैप को स्कैन करें। Pahunch robots.txt का पालन करता है; मिली योजनाएँ समीक्षा कतार में जाती हैं और स्वतः प्रकाशित नहीं होतीं। स्कैन में कुछ मिनट लग सकते हैं।')}</p></div>
-            <button type="button" className="button button-outline" onClick={checkOfficialSources} disabled={checkingSources}><RefreshCw size={15} className={checkingSources ? 'source-check-spinning' : ''} />{checkingSources ? text('Scanning…', 'स्कैन हो रहा है…') : text('Scan sources now', 'स्रोत स्कैन करें')}</button>
-          </div>
-          <div className="source-health-summary">
-            <div><strong>{registeredSources.length}</strong><span>{text('Active sources', 'सक्रिय स्रोत')}</span></div>
-            <div><strong>{registeredSources.filter(source => !source.last_error).length}</strong><span>{text('No current issue', 'वर्तमान समस्या नहीं')}</span></div>
-            <div><strong>{registeredSources.filter(source => source.last_error).length}</strong><span>{text('Need attention', 'ध्यान देने योग्य')}</span></div>
-          </div>
-          <div className="source-notice">
-            <strong>{text('About these sources', 'इन स्रोतों के बारे में')}</strong>
-            <p>{text('India.gov.in, the National Government Services Portal, and the National Scholarship Portal are configured here. myScheme is not automatically scanned because its terms require written permission for bots.', 'India.gov.in, National Government Services Portal और National Scholarship Portal यहाँ कॉन्फ़िगर हैं। myScheme को स्वतः स्कैन नहीं किया जाता क्योंकि उसकी शर्तों में बॉट के लिए लिखित अनुमति आवश्यक है।')}</p>
-          </div>
-          <form className="discovery-feed-form" onSubmit={addSchemeSource}>
-            <label>{text('Source name', 'स्रोत का नाम')}<input required minLength="2" maxLength="100" value={sourceName} onChange={event => setSourceName(event.target.value)} placeholder={text('e.g. Punjab scheme directory', 'उदाहरण: पंजाब योजना निर्देशिका')} /></label>
-            <label>{text('Official HTTPS URL', 'आधिकारिक HTTPS URL')}<input required type="url" maxLength="1000" value={sourceUrl} onChange={event => setSourceUrl(event.target.value)} placeholder="https://department.gov.in/schemes" /></label>
-            <label>{text('Source type', 'स्रोत प्रकार')}<select value={sourceType} onChange={event => setSourceType(event.target.value)}><option value="webpage">Webpage</option><option value="sitemap">Sitemap</option><option value="pdf">PDF</option><option value="api">API</option></select></label>
-            <label>{text('Coverage', 'क्षेत्र')}<select value={sourceLevel} onChange={event => setSourceLevel(event.target.value)}><option value="central">National</option><option value="state">State</option><option value="ut">Union Territory</option></select></label>
-            {sourceLevel !== 'central' && <label>{text('State / UT', 'राज्य / केंद्र शासित प्रदेश')}<select value={sourceState} onChange={event => setSourceState(event.target.value)}><option value="">Select</option>{indianStates.map(state => <option key={state} value={state}>{state}</option>)}</select></label>}
-            <button className="button button-primary" disabled={addingSource}><Plus size={15} />{addingSource ? text('Adding…', 'जोड़ा जा रहा है…') : text('Register source', 'स्रोत पंजीकृत करें')}</button>
-          </form>
-          {registeredSources.length
-            ? <>
-              {registeredSources.some(source => !source.last_error) && <div className="source-registry-list">{renderSourceRows(registeredSources.filter(source => !source.last_error))}</div>}
-              {registeredSources.some(source => source.last_error) && <details className="source-attention-group">
-                <summary>{text('Needs attention', 'ध्यान देने योग्य')} · {registeredSources.filter(source => source.last_error).length}</summary>
-                <p>{text('These sources may be unavailable or may not allow automated access. Review the guidance before retrying.', 'ये स्रोत उपलब्ध नहीं हो सकते या स्वचालित पहुँच की अनुमति नहीं देते। दोबारा प्रयास करने से पहले सुझाव देखें।')}</p>
-                <div className="source-registry-list">{renderSourceRows(registeredSources.filter(source => source.last_error))}</div>
-              </details>}
-            </>
-            : <p className="source-check-empty">{text('No official web sources are configured yet.', 'अभी कोई आधिकारिक वेब स्रोत कॉन्फ़िगर नहीं है।')}</p>}
-        </section>
-        </>}
+
         {adminSection === 'catalog' && formOpen && <form className="admin-scheme-form" onSubmit={submit}>
           <h3 className="admin-field-wide">{editingId ? text('Edit scheme', 'योजना संपादित करें') : text('Add scheme', 'योजना जोड़ें')}</h3>
           <label>{text('Scheme name *', 'योजना का नाम *')}<input required minLength="3" maxLength="160" value={form.name} onChange={event => set('name', event.target.value)} /></label>
@@ -1576,7 +1425,7 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
 
         {adminSection === 'catalog' && <div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>{text('Scheme', 'योजना')}</th><th>{text('Status', 'स्थिति')}</th><th>{text('Category', 'श्रेणी')}</th><th>{text('Department', 'विभाग')}</th><th>{text('Eligibility rules', 'पात्रता नियम')}</th><th>{text('Source / official site', 'स्रोत / आधिकारिक साइट')}</th><th>{text('Action', 'कार्रवाई')}</th></tr></thead><tbody>{schemes.map(scheme => {
           const sourceBadge = schemeSourceBadge(scheme, language)
-          return <tr key={scheme.id}><td><strong>{scheme.name}</strong><span style={{ display: 'inline-flex', width: 'fit-content', marginTop: '0.3rem', padding: '0.2rem 0.5rem', borderRadius: 999, background: sourceBadge.tone, color: sourceBadge.text, border: `1px solid ${sourceBadge.border}`, fontSize: '0.68rem', fontWeight: 700 }}>{sourceBadge.label}</span><small>{scheme.documents?.length || 0} {text('required documents', 'ज़रूरी दस्तावेज़')}</small></td><td><span style={{ display: 'inline-block', padding: '0.25rem 0.5rem', borderRadius: 999, background: statusMeta[scheme.status]?.color || '#9ca3af', color: '#fff', fontWeight: 600, fontSize: '0.72rem' }}>{statusMeta[scheme.status]?.label || scheme.status || text('Draft', 'प्रारूप')}</span></td><td>{text(scheme.category, ({ Agriculture: 'कृषि', Education: 'शिक्षा', Healthcare: 'स्वास्थ्य', Housing: 'आवास', Business: 'व्यवसाय', 'Social welfare': 'सामाजिक कल्याण', Other: 'अन्य' })[scheme.category] || scheme.category)}</td><td>{scheme.department}</td><td>{[scheme.max_income != null && `≤ ₹${Number(scheme.max_income).toLocaleString('en-IN')}`, scheme.min_age != null && `${text('age', 'उम्र')} ${scheme.min_age}+`, scheme.max_age != null && `${text('age', 'उम्र')} ≤${scheme.max_age}`, ...(Array.isArray(scheme.states) ? scheme.states : [])].filter(Boolean).join(', ') || text('No limits set', 'कोई सीमा नहीं')}</td><td>{scheme.source_url ? <a href={scheme.source_url} target="_blank" rel="noopener noreferrer" aria-label={text(scheme.catalog_source === 'web_scrape' ? `Discovered source for ${scheme.name}` : `Official application website for ${scheme.name}`, scheme.catalog_source === 'web_scrape' ? `${scheme.name} का खोजा गया स्रोत` : `${scheme.name} की आधिकारिक आवेदन वेबसाइट`)}><ExternalLink size={15} /></a> : '—'}</td><td><div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+          return <tr key={scheme.id}><td><strong>{scheme.name}</strong><span style={{ display: 'inline-flex', width: 'fit-content', marginTop: '0.3rem', padding: '0.2rem 0.5rem', borderRadius: 999, background: sourceBadge.tone, color: sourceBadge.text, border: `1px solid ${sourceBadge.border}`, fontSize: '0.68rem', fontWeight: 700 }}>{sourceBadge.label}</span><small>{scheme.documents?.length || 0} {text('required documents', 'ज़रूरी दस्तावेज़')}</small></td><td><span style={{ display: 'inline-block', padding: '0.25rem 0.5rem', borderRadius: 999, background: statusMeta[scheme.status]?.color || '#9ca3af', color: '#fff', fontWeight: 600, fontSize: '0.72rem' }}>{statusMeta[scheme.status]?.label || scheme.status || text('Draft', 'प्रारूप')}</span></td><td>{text(scheme.category, ({ Agriculture: 'कृषि', Education: 'शिक्षा', Healthcare: 'स्वास्थ्य', Housing: 'आवास', Business: 'व्यवसाय', 'Social welfare': 'सामाजिक कल्याण', Other: 'अन्य' })[scheme.category] || scheme.category)}</td><td>{scheme.department}</td><td>{[scheme.max_income != null && `≤ ₹${Number(scheme.max_income).toLocaleString('en-IN')}`, scheme.min_age != null && `${text('age', 'उम्र')} ${scheme.min_age}+`, scheme.max_age != null && `${text('age', 'उम्र')} ≤${scheme.max_age}`, ...(Array.isArray(scheme.states) ? scheme.states : [])].filter(Boolean).join(', ') || text('No limits set', 'कोई सीमा नहीं')}</td><td>{scheme.source_url ? <a href={scheme.source_url} target="_blank" rel="noopener noreferrer" aria-label={text(`Reference for ${scheme.name}`, `संदर्भ: ${scheme.name}`)}><ExternalLink size={15} /></a> : '—'}</td><td><div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <button className="button button-outline" type="button" onClick={() => editScheme(scheme)}>{text('Edit', 'संपादित करें')}</button>
                 <button className="icon-button admin-delete" aria-label={text(`Delete ${scheme.name}`, `${scheme.name} हटाएँ`)} onClick={() => removeScheme(scheme)}><Trash2 size={16} /></button>
               </div></td></tr>
@@ -1599,94 +1448,28 @@ function AdminConsole({ token, schemes, profiles, auditLogs, sourceChecks = [], 
           ) : <div style={{ color: '#4b5563' }}>{text('No audit activity yet.', 'अभी कोई ऑडिट गतिविधि नहीं है।')}</div>}
         </div>}
       </div>
+      {adminSection === 'catalog' && <SchemePagination page={schemePage} total={totalSchemes} onChange={onPageChange} language={language} />}
     </section>
   )
 }
 
-function ReviewQueuePanel({ token, schemes, candidates = [], auditLogs, onReviewed, language = 'en' }) {
+function ReviewQueuePanel({ token, schemes, auditLogs, schemePage, totalSchemes, onPageChange, onReviewed, language = 'en' }) {
   const [selectedId, setSelectedId] = useState(null)
   const [reviewAction, setReviewAction] = useState('approve')
   const [reviewNotes, setReviewNotes] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [selectedCandidateId, setSelectedCandidateId] = useState(null)
-  const [candidateScheme, setCandidateScheme] = useState(null)
-  const [candidateNotes, setCandidateNotes] = useState('')
-  const [candidateBusy, setCandidateBusy] = useState(false)
+
+
+
+
   const text = english => tr(english, language)
   const queue = (schemes || []).filter(scheme => ['draft', 'rejected', 'inactive'].includes(scheme.status))
-  const candidateQueue = (candidates || []).filter(candidate => candidate.status === 'pending')
 
-  function schemeDraftFromCandidate(candidate) {
-    const extracted = candidate.extracted_data || {}
-    const region = extracted.source_region || {}
-    const governmentLevel = extracted.government_level || candidate.source_government_level || 'central'
-    const state = extracted.state_ut || candidate.source_state || ''
-    const categoryText = `${extracted.beneficiary_categories?.join(' ') || ''} ${extracted.department || ''} ${candidate.title || ''}`.toLowerCase()
-    const category = ['agriculture', 'education', 'healthcare', 'housing', 'business', 'energy', 'livelihoods', 'insurance']
-      .find(item => categoryText.includes(item)) || 'Social welfare'
-    return {
-      name: extracted.scheme_name || candidate.title || '',
-      department: extracted.department || candidate.source_department || '',
-      category,
-      summary: extracted.description || extracted.objectives || '',
-      benefit: extracted.benefits || '',
-      min_income: extracted.minimum_income ?? null,
-      max_income: extracted.maximum_income ?? null,
-      min_age: extracted.minimum_age ?? null,
-      max_age: extracted.maximum_age ?? null,
-      states: state ? [state] : [],
-      districts: extracted.applicable_districts || [],
-      categories: extracted.beneficiary_categories || [],
-      genders: (extracted.gender_restrictions || []).map(value => value.toLowerCase()),
-      documents: extracted.required_documents || [],
-      deadline: extracted.application_deadline || null,
-      government_level: governmentLevel,
-      applicability_scope: extracted.applicable_districts?.length ? 'district' : state ? 'state' : 'national',
-      region_code: region.region_code || candidate.source_region_code || 'IN',
-      objectives: extracted.objectives || '',
-      eligibility_criteria: extracted.eligibility_criteria || '',
-      beneficiary_categories: extracted.beneficiary_categories || [],
-      occupation_restrictions: extracted.occupation_restrictions || [],
-      application_procedure: extracted.application_procedure || '',
-      application_start_date: extracted.application_start_date || null,
-      application_deadline: extracted.application_deadline || null,
-      scheme_valid_from: extracted.scheme_valid_from || null,
-      scheme_valid_until: extracted.scheme_valid_until || null,
-      source_publication_date: extracted.source_publication_date || null,
-      last_updated_at: null,
-      featured: false,
-      source_url: extracted.application_url || candidate.source_url,
-      last_verified_at: null,
-      application_status: 'not_stated',
-      window_notes: '',
-      eligibility_notes: '',
-      is_sample_data: false,
-    }
-  }
 
-  async function reviewCandidate(candidate, action, scheme = null) {
-    try {
-      setCandidateBusy(true)
-      setError('')
-      await request(`/admin/scheme-discovery-candidates/${encodeURIComponent(candidate.id)}/review`, {
-        method: 'POST',
-        body: JSON.stringify({
-          action,
-          notes: candidateNotes,
-          ...(scheme ? { scheme } : {}),
-        }),
-      }, token)
-      setSelectedCandidateId(null)
-      setCandidateScheme(null)
-      setCandidateNotes('')
-      onReviewed?.()
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setCandidateBusy(false)
-    }
-  }
+
+
+
 
   async function saveReview(scheme) {
     if (!scheme) return
@@ -1731,7 +1514,7 @@ function ReviewQueuePanel({ token, schemes, candidates = [], auditLogs, onReview
           <div>
             <span className="eyebrow">{text('REVIEW QUEUE', 'समीक्षा कतार')}</span>
             <h2><CheckCircle2 size={19} /> {text('Scheme drafts', 'योजना प्रारूप')}</h2>
-            <p>{text('Review manually added or imported schemes here. Web-scraped candidates are in the separate section below.', 'यहाँ मैन्युअल रूप से जोड़ी या आयात की गई योजनाओं की समीक्षा करें। वेब से मिली योजनाएँ नीचे अलग अनुभाग में हैं।')}</p>
+            <p>{text('Check every imported detail and official application URL before publishing a scheme.', 'योजना प्रकाशित करने से पहले सभी आयातित विवरण और आधिकारिक आवेदन URL जाँचें।')}</p>
           </div>
         </div>
         {error && <div className="alert alert-error" role="alert"><CircleHelp size={16} />{error}</div>}
@@ -1755,7 +1538,7 @@ function ReviewQueuePanel({ token, schemes, candidates = [], auditLogs, onReview
                 {text('Application window', 'आवेदन अवधि')}: {scheme.application_status || 'not stated'}{scheme.window_notes ? ` — ${scheme.window_notes}` : ''}
               </p>
               {scheme.eligibility_notes && <p style={{ margin: '0 0 0.5rem', color: '#4b5563', fontSize: '0.85rem' }}>{text('Eligibility verification needed', 'पात्रता जाँच आवश्यक')}: {scheme.eligibility_notes}</p>}
-              {scheme.last_verified_at && <p style={{ margin: '0 0 0.75rem', color: '#6b7280', fontSize: '0.78rem' }}>{text('Source checked', 'स्रोत जाँच तिथि')}: {scheme.last_verified_at} · <a href={scheme.source_url} target="_blank" rel="noopener noreferrer">{text('Official source', 'आधिकारिक स्रोत')}</a></p>}
+              {scheme.source_url && <p style={{ margin: '0 0 0.75rem', color: '#92400e', fontSize: '0.82rem' }}>{text('Unverified dataset reference — check it before publishing', 'असत्यापित डेटासेट संदर्भ — प्रकाशित करने से पहले जाँचें')}: <a href={scheme.source_url} target="_blank" rel="noopener noreferrer">{text('Open reference', 'संदर्भ खोलें')}</a></p>}
               <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
                 <button className="button button-outline" type="button" onClick={() => setSelectedId(selectedId === scheme.id ? null : scheme.id)}>{selectedId === scheme.id ? text('Close', 'बंद करें') : text('Review', 'समीक्षा')}</button>
                 <button className="button button-primary" type="button" onClick={() => approveScheme(scheme)} disabled={busy}>{text('Approve & publish', 'स्वीकृत करके प्रकाशित करें')}</button>
@@ -1775,80 +1558,10 @@ function ReviewQueuePanel({ token, schemes, candidates = [], auditLogs, onReview
             </div>
           )}) : <div className="admin-empty">{text('No schemes are waiting for review.', 'समीक्षा के लिए कोई योजना लंबित नहीं है।')}</div>}
         </div>
+        <SchemePagination page={schemePage} total={totalSchemes} onChange={onPageChange} language={language} />
       </div>
 
-      <div className="admin-panel">
-        <div className="admin-panel-heading">
-          <div>
-            <span className="eyebrow">{text('WEB DISCOVERY', 'वेब खोज')}</span>
-            <h2><RefreshCw size={19} /> {text('Scraped candidates', 'स्क्रैप की गई योजनाएँ')} <span className="review-count">{candidateQueue.length}</span></h2>
-            <p>{text('Check the official source and evidence before approving. New schemes remain unpublished until you complete and approve their details.', 'स्वीकृति से पहले आधिकारिक स्रोत और प्रमाण जाँचें। नई योजनाएँ विवरण पूरा करके स्वीकृत करने तक अप्रकाशित रहती हैं।')}</p>
-          </div>
-        </div>
-        {candidateQueue.length ? <div className="candidate-review-list">
-          {candidateQueue.map(candidate => {
-            const extracted = candidate.extracted_data || {}
-            const quotes = candidate.evidence?.quotes || []
-            const isNewScheme = candidate.candidate_type === 'new_scheme'
-            const selected = selectedCandidateId === candidate.id
-            const typeLabel = candidate.candidate_type === 'scheme_update'
-              ? text('Possible scheme update', 'संभावित योजना अपडेट')
-              : candidate.candidate_type === 'lifecycle_alert'
-                ? text('Application status alert', 'आवेदन स्थिति सूचना')
-                : text('New scheme candidate', 'नई योजना')
-            return <article className="candidate-review-card" key={candidate.id}>
-              <div className="candidate-review-header">
-                <div>
-                  <span className="candidate-type-tag">{typeLabel}</span>
-                  <h3>{candidate.title}</h3>
-                  <small>{candidate.source_name || text('Official source', 'आधिकारिक स्रोत')} · {new Date(candidate.first_discovered_at).toLocaleDateString('en-IN')}</small>
-                </div>
-                <a className="candidate-source-link" href={candidate.source_url} target="_blank" rel="noopener noreferrer">
-                  {text('Open source', 'स्रोत खोलें')} <ExternalLink size={14} />
-                </a>
-              </div>
-              {extracted.description && <p className="candidate-summary">{extracted.description}</p>}
-              <details className="candidate-evidence">
-                <summary>{text('Extracted details and evidence', 'निकाले गए विवरण और प्रमाण')}</summary>
-                {candidate.changed_fields?.length > 0 && <p>{text('Fields changed', 'बदले गए फ़ील्ड')}: {candidate.changed_fields.join(', ')}</p>}
-                <dl>{Object.entries(extracted)
-                  .filter(([key, value]) => key !== 'source_region' && key !== 'evidence' && value !== null && value !== '' && (!Array.isArray(value) || value.length))
-                  .slice(0, 14)
-                  .map(([key, value]) => <div key={key}><dt>{key.replaceAll('_', ' ')}</dt><dd>{Array.isArray(value) ? value.join(', ') : String(value)}</dd></div>)}</dl>
-                {quotes.length > 0 && <div className="candidate-quotes"><strong>{text('Source evidence', 'स्रोत प्रमाण')}</strong>{quotes.slice(0, 6).map((item, index) => <blockquote key={`${item.field_name}-${index}`}><span>{item.field_name.replaceAll('_', ' ')}</span> “{item.quote}”</blockquote>)}</div>}
-                {candidate.evidence?.evidence_warnings?.length > 0 && <p className="candidate-warning">{text('Some extracted fields lacked matching quotes and were discarded:', 'कुछ निकाले गए फ़ील्ड के मेल खाते उद्धरण नहीं मिले और उन्हें हटाया गया:')} {candidate.evidence.evidence_warnings.join(', ')}</p>}
-              </details>
-              {isNewScheme ? <div className="candidate-review-actions">
-                <button className="button button-outline" type="button" onClick={() => {
-                  setSelectedCandidateId(selected ? null : candidate.id)
-                  setCandidateScheme(selected ? null : schemeDraftFromCandidate(candidate))
-                  setCandidateNotes('')
-                  setError('')
-                }}>{selected ? text('Close details', 'विवरण बंद करें') : text('Complete details to approve', 'स्वीकृति के लिए विवरण भरें')}</button>
-                <button className="button button-outline candidate-reject" type="button" onClick={() => reviewCandidate(candidate, 'reject')} disabled={candidateBusy}>{text('Reject', 'अस्वीकार करें')}</button>
-              </div> : <div className="candidate-review-actions">
-                <button className="button button-primary" type="button" onClick={() => reviewCandidate(candidate, 'approve')} disabled={candidateBusy}>{text('Approve verified update', 'जाँचा गया अपडेट स्वीकारें')}</button>
-                <button className="button button-outline candidate-reject" type="button" onClick={() => reviewCandidate(candidate, 'reject')} disabled={candidateBusy}>{text('Reject', 'अस्वीकार करें')}</button>
-              </div>}
-              {selected && candidateScheme && <form className="candidate-review-form" onSubmit={event => { event.preventDefault(); reviewCandidate(candidate, 'approve', candidateScheme) }}>
-                <p>{text('Check every value against the linked official source. Approval publishes this scheme.', 'हर विवरण को जुड़े आधिकारिक स्रोत से जाँचें। स्वीकृति के बाद योजना प्रकाशित होगी।')}</p>
-                <label>{text('Scheme name', 'योजना का नाम')}<input required minLength="3" maxLength="160" value={candidateScheme.name} onChange={event => setCandidateScheme(current => ({ ...current, name: event.target.value }))} /></label>
-                <label>{text('Department', 'विभाग')}<input required minLength="2" maxLength="160" value={candidateScheme.department} onChange={event => setCandidateScheme(current => ({ ...current, department: event.target.value }))} /></label>
-                <label>{text('Category', 'श्रेणी')}<select value={candidateScheme.category} onChange={event => setCandidateScheme(current => ({ ...current, category: event.target.value }))}>{['Agriculture', 'Education', 'Healthcare', 'Housing', 'Business', 'Energy', 'Livelihoods', 'Insurance', 'Social welfare', 'Other'].map(category => <option key={category} value={category}>{categoryLabel(category, language)}</option>)}</select></label>
-                <label>{text('Benefit', 'लाभ')}<input required minLength="2" maxLength="300" value={candidateScheme.benefit} onChange={event => setCandidateScheme(current => ({ ...current, benefit: event.target.value }))} /></label>
-                <label className="candidate-review-wide">{text('Description', 'विवरण')}<textarea required minLength="10" maxLength="1000" value={candidateScheme.summary} onChange={event => setCandidateScheme(current => ({ ...current, summary: event.target.value }))} /></label>
-                <label className="candidate-review-wide">{text('Official application/source URL', 'आधिकारिक आवेदन/स्रोत URL')}<input required type="url" value={candidateScheme.source_url} onChange={event => setCandidateScheme(current => ({ ...current, source_url: event.target.value }))} /></label>
-                <label className="candidate-review-wide">{text('Required documents (one per line)', 'ज़रूरी दस्तावेज़ (हर पंक्ति में एक)')}<textarea value={candidateScheme.documents.join('\n')} onChange={event => setCandidateScheme(current => ({ ...current, documents: event.target.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean) }))} /></label>
-                <label className="candidate-review-wide">{text('Review notes (optional)', 'समीक्षा नोट (वैकल्पिक)')}<textarea maxLength="1000" value={candidateNotes} onChange={event => setCandidateNotes(event.target.value)} /></label>
-                <div className="candidate-review-wide candidate-review-actions">
-                  <button className="button button-primary" disabled={candidateBusy}>{candidateBusy ? text('Saving…', 'सहेजा जा रहा है…') : text('Approve and publish', 'स्वीकृत करें और प्रकाशित करें')}</button>
-                  <button className="button button-outline" type="button" onClick={() => reviewCandidate(candidate, 'reject')} disabled={candidateBusy}>{text('Reject candidate', 'उम्मीदवार अस्वीकार करें')}</button>
-                </div>
-              </form>}
-            </article>
-          })}
-        </div> : <p className="admin-empty">{text('No scraped candidates are waiting. Run a scan in Scheme management → Web scraping.', 'कोई स्क्रैप की गई योजना लंबित नहीं है। योजना प्रबंधन → वेब स्क्रैपिंग में स्कैन चलाएँ।')}</p>}
-      </div>
+
 
       <div className="admin-panel" style={{ marginTop: '1rem' }}>
         <div className="admin-panel-heading">
@@ -1886,11 +1599,11 @@ function App() {
   const [profile, setProfile] = useState({ age: '', annual_income: '', state: '', category: '', gender: '' })
   const [schemes, setSchemes] = useState([])
   const [adminSchemes, setAdminSchemes] = useState([])
-  const [discoveryCandidates, setDiscoveryCandidates] = useState([])
-  const [sourceChecks, setSourceChecks] = useState([])
+  const [adminSchemesPage, setAdminSchemesPage] = useState(1)
+  const [adminSchemesTotal, setAdminSchemesTotal] = useState(0)
+  const [adminSchemeStatusCounts, setAdminSchemeStatusCounts] = useState({})
   const [adminProfiles, setAdminProfiles] = useState([])
   const [volunteerApplications, setVolunteerApplications] = useState([])
-  const [registeredSources, setRegisteredSources] = useState([])
   const [helpRequestRevision, setHelpRequestRevision] = useState(0)
   const [auditLogs, setAuditLogs] = useState([])
   const [query, setQuery] = useState('')
@@ -1953,18 +1666,17 @@ function App() {
           : Promise.resolve({ items: [] }),
       ]
       if (me.role === 'admin') {
-        tasks.push(request('/admin/profiles', {}, authToken), request('/admin/schemes', {}, authToken), request('/admin/audit-logs?limit=20', {}, authToken), request('/admin/volunteer-applications', {}, authToken), request('/admin/schemes/source-checks', {}, authToken), request('/admin/scheme-sources', {}, authToken), request('/admin/scheme-discovery-candidates?status=pending', {}, authToken))
+        tasks.push(request('/admin/profiles', {}, authToken), request(`/admin/schemes?page=${adminSchemesPage}&page_size=100`, {}, authToken), request('/admin/audit-logs?limit=20', {}, authToken), request('/admin/volunteer-applications', {}, authToken))
       }
       const results = await Promise.all(tasks)
-      const [catalogue, adminProfilesResult, adminSchemesResult, auditLogsResult, volunteerApplicationsResult, sourceChecksResult, registeredSourcesResult, discoveryCandidatesResult] = results
+      const [catalogue, adminProfilesResult, adminSchemesResult, auditLogsResult, volunteerApplicationsResult] = results
       setSchemes(catalogue.items)
       setAdminProfiles(adminProfilesResult?.items || [])
       setAdminSchemes(adminSchemesResult?.items || [])
+      setAdminSchemesTotal(adminSchemesResult?.total || 0)
+      setAdminSchemeStatusCounts(adminSchemesResult?.status_counts || {})
       setAuditLogs(auditLogsResult?.items || [])
       setVolunteerApplications(volunteerApplicationsResult?.items || [])
-      setSourceChecks(sourceChecksResult?.items || [])
-      setRegisteredSources(registeredSourcesResult?.items || [])
-      setDiscoveryCandidates(discoveryCandidatesResult?.items || [])
       if (me.role === 'admin') {
         setPage(current => ['admin', 'review', 'volunteers', 'volunteer'].includes(current) ? current : 'admin')
       } else if (!complete) {
@@ -1979,7 +1691,7 @@ function App() {
     } finally {
       setLoading(false)
     }
-  }, [token])
+  }, [token, adminSchemesPage])
 
   useEffect(() => { if (token) refresh(token) }, [token, refresh])
   useEffect(() => {
@@ -1987,17 +1699,11 @@ function App() {
     let active = true
     const syncSchemeOperations = async () => {
       try {
-        const [schemesResult, sourcesResult, checksResult, candidatesResult] = await Promise.all([
-          request('/admin/schemes', {}, token),
-          request('/admin/scheme-sources', {}, token),
-          request('/admin/schemes/source-checks', {}, token),
-          request('/admin/scheme-discovery-candidates?status=pending', {}, token),
-        ])
+        const schemesResult = await request(`/admin/schemes?page=${adminSchemesPage}&page_size=100`, {}, token)
         if (active) {
           setAdminSchemes(schemesResult.items || [])
-          setRegisteredSources(sourcesResult.items || [])
-          setSourceChecks(checksResult.items || [])
-          setDiscoveryCandidates(candidatesResult.items || [])
+          setAdminSchemesTotal(schemesResult.total || 0)
+          setAdminSchemeStatusCounts(schemesResult.status_counts || {})
         }
       } catch (syncError) {
         if (active) {
@@ -2011,7 +1717,7 @@ function App() {
       active = false
       window.clearInterval(intervalId)
     }
-  }, [token, user?.role, page])
+  }, [token, user?.role, page, adminSchemesPage])
   useEffect(() => {
     if (user?.volunteer_status === 'approved' && page === 'volunteer-help') {
       setPage('volunteer')
@@ -2084,7 +1790,7 @@ function App() {
     .filter(scheme => scheme.eligible)
     .sort((left, right) => (right.eligibility_matches?.length || 0) - (left.eligibility_matches?.length || 0))
   const pendingReviewCount = isAdmin
-    ? adminSchemes.filter(scheme => ['draft', 'rejected', 'inactive'].includes(scheme.status)).length + discoveryCandidates.length
+    ? (adminSchemeStatusCounts.draft || 0) + (adminSchemeStatusCounts.rejected || 0) + (adminSchemeStatusCounts.inactive || 0)
     : 0
   const isVolunteer = user?.volunteer_status === 'approved'
   const pendingVolunteerApplications = volunteerApplications.filter(application => application.status === 'pending').length
@@ -2133,8 +1839,8 @@ function App() {
     overview: 'Let’s find the support that can make a difference for you.',
     schemes: 'Explore support from government programmes across India.',
     profile: 'Add your age, household income, and state before exploring schemes.',
-    review: 'Review scheme drafts and web-discovered candidates before they are published.',
-    admin: 'Manage schemes, official web sources, and administrator-only account activity.',
+    review: 'Review scheme drafts before they are published.',
+    admin: 'Manage the scheme catalogue and administrator-only account activity.',
     volunteers: 'Approve volunteer applications before they can receive citizen requests.',
     volunteer: 'Requests assigned to you appear here. Open a chat to coordinate guidance with each citizen.',
     'volunteer-help': 'Tell us which scheme you need help with. No eligibility-profile details are required to ask.',
@@ -2177,8 +1883,8 @@ function App() {
             {page === 'volunteer-apply' && !isAdmin && <VolunteerApplicationPanel status={user?.volunteer_status} token={token} onStatusChange={volunteer_status => { setUser(current => current ? { ...current, volunteer_status } : current); if (volunteer_status === 'approved') setPage('volunteer') }} language={language} />}
             {page === 'volunteer' && isVolunteer && <VolunteerRequestsPanel token={token} currentUserId={user?.id} volunteerName={user?.full_name} language={language} />}
             {page === 'volunteers' && isAdmin && <VolunteerApplicationsPanel token={token} applications={volunteerApplications} onReviewed={() => { setNotice('Volunteer access updated.'); refresh() }} onRefresh={() => refresh()} language={language} />}
-            {page === 'review' && user?.role === 'admin' && <ReviewQueuePanel token={token} schemes={adminSchemes} candidates={discoveryCandidates} auditLogs={auditLogs} onReviewed={() => { setNotice(language === 'hi' ? 'समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
-            {page === 'admin' && user?.role === 'admin' && <AdminConsole token={token} schemes={adminSchemes} profiles={adminProfiles} auditLogs={auditLogs} sourceChecks={sourceChecks} registeredSources={registeredSources} onSourcesChanged={setRegisteredSources} onCreated={isEditing => { setNotice(language === 'hi' ? (isEditing ? 'योजना बदल दी गई है और समीक्षा के लिए भेजी गई है।' : 'योजना जोड़ दी गई।') : (isEditing ? 'Scheme updated and sent for review.' : 'Scheme added to the catalogue.')); refresh() }} onImported={({ imported, skipped }) => { setNotice(language === 'hi' ? (imported ? `${imported} योजनाएँ समीक्षा के लिए आयात हुईं; ${skipped} पहले से मौजूद थीं।` : 'कोई नई योजना नहीं मिली; मौजूदा रिकॉर्ड नहीं बदले।') : (imported ? `${imported} schemes imported as drafts for review; ${skipped} existing records were left unchanged.` : 'No new schemes found; existing records were left unchanged.')); refresh() }} onSourceChecked={result => { setNotice(language === 'hi' ? `${result.checked} स्रोत जाँचे गए; ${result.candidates} समीक्षा उम्मीदवार मिले; ${result.errors} में त्रुटि मिली।` : `Checked ${result.checked} sources; found ${result.candidates} review candidates; ${result.errors} errors.`); refresh() }} onDeleted={(message, schemeId) => { setAdminSchemes(current => current.filter(scheme => scheme.id !== schemeId)); setNotice(message || (language === 'hi' ? 'योजना हटा दी गई।' : 'Scheme removed.')); refresh() }} onReviewed={() => { setNotice(language === 'hi' ? 'योजना की समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
+            {page === 'review' && user?.role === 'admin' && <ReviewQueuePanel token={token} schemes={adminSchemes} schemePage={adminSchemesPage} totalSchemes={adminSchemesTotal} onPageChange={setAdminSchemesPage} auditLogs={auditLogs} onReviewed={() => { setNotice(language === 'hi' ? 'समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
+            {page === 'admin' && user?.role === 'admin' && <AdminConsole token={token} schemes={adminSchemes} profiles={adminProfiles} auditLogs={auditLogs} schemePage={adminSchemesPage} totalSchemes={adminSchemesTotal} schemeStatusCounts={adminSchemeStatusCounts} onPageChange={setAdminSchemesPage} onCreated={isEditing => { setAdminSchemesPage(1); setNotice(language === 'hi' ? (isEditing ? 'योजना बदल दी गई है और समीक्षा के लिए भेजी गई है।' : 'योजना जोड़ दी गई।') : (isEditing ? 'Scheme updated and sent for review.' : 'Scheme added to the catalogue.')); refresh() }} onImported={({ imported, skipped }) => { setAdminSchemesPage(1); setNotice(language === 'hi' ? (imported ? `${imported} योजनाएँ समीक्षा के लिए आयात हुईं; ${skipped} पहले से मौजूद थीं।` : 'कोई नई योजना नहीं मिली; मौजूदा रिकॉर्ड नहीं बदले।') : (imported ? `${imported} schemes imported as drafts for review; ${skipped} existing records were left unchanged.` : 'No new schemes found; existing records were left unchanged.')); refresh() }} onDeleted={(message, schemeId) => { setAdminSchemes(current => current.filter(scheme => scheme.id !== schemeId)); setNotice(message || (language === 'hi' ? 'योजना हटा दी गई।' : 'Scheme removed.')); refresh() }} onReviewed={() => { setNotice(language === 'hi' ? 'योजना की समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
           </>}
           <footer className="page-footer"><span>© 2026 Pahunch <span>·</span> {tr('Made to make support easier to reach.', language)}</span>{!isAdmin && <button onClick={() => setAssistantOpen(true)}><CircleHelp size={14} /> {tr('Help & guidance', language)}</button>}<button className="footer-signout" onClick={signOut}><LogOut size={14} /> {tr('Sign out', language)}</button></footer>
         </div>

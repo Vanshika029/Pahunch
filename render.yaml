@@ -14,9 +14,5 @@ services:
         generateValue: true
       - key: PAHUNCH_FRONTEND_DIST
         value: /app/frontend/dist
-      - key: PAHUNCH_SCHEME_CHECK_INTERVAL_HOURS
-        value: "168"
       - key: PAHUNCH_SARVAM_API_KEY
-        sync: false
-      - key: PAHUNCH_GEMINI_API_KEY
         sync: false
