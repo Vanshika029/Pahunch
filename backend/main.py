@@ -412,7 +412,8 @@ def publish_initial_dataset_schemes(db: DatabaseConnection) -> None:
         eligibility_notes, 'Unverified third-party Kaggle snapshot',
         'Unverified third-party dataset snapshot')
         WHERE catalog_source = 'dataset_import'
-        AND eligibility_notes LIKE '%Unverified third-party Kaggle snapshot%'"""
+        AND eligibility_notes LIKE ?""",
+        ("%Unverified third-party Kaggle snapshot%",),
     )
     approval_note = (
         "Shown in the public directory from bundled dataset content. Scheme details and links have not "
@@ -428,8 +429,8 @@ def publish_initial_dataset_schemes(db: DatabaseConnection) -> None:
             """UPDATE schemes SET status = 'published', lifecycle_status = 'active',
             approval_notes = ?, updated_at = CURRENT_TIMESTAMP
             WHERE id = ? AND catalog_source = 'dataset_import' AND status = 'draft'
-            AND approval_notes LIKE 'Imported from % snapshot dated %'""",
-            (approval_note, scheme_id),
+            AND approval_notes LIKE ?""",
+            (approval_note, scheme_id, "Imported from % snapshot dated %"),
         )
         published_count += max(cursor.rowcount, 0)
     if published_count < 500:
