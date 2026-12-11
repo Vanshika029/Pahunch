@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import re
 import zipfile
@@ -8,9 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-KAGGLE_DATASET_PATH = Path(__file__).resolve().parent / "datasets" / "indian_government_schemes_2026_09.zip"
-KAGGLE_DATASET_URL = "https://www.kaggle.com/datasets/suyashbaoney/indian-government-schemes-data-september-2026"
-KAGGLE_DATASET_DATE = "2026-09-20"
+SCHEME_DATASET_PATH = Path(__file__).resolve().parent / "datasets" / "indian_government_schemes_2026_09.zip"
+SCHEME_DATASET_DATE = "2026-09-20"
 _URL_PATTERN = re.compile(r"https://[^\s,;<>\"']+", re.IGNORECASE)
 _ID_PATTERN = re.compile(r"[^a-z0-9-]+")
 
@@ -72,15 +72,15 @@ def _category(value: str) -> str:
     return "Social welfare"
 
 
-def load_kaggle_scheme_records(
+def load_scheme_dataset_records(
     regions: dict[str, tuple[str, str]],
-    archive_path: Path = KAGGLE_DATASET_PATH,
+    archive_path: Path = SCHEME_DATASET_PATH,
 ) -> list[dict[str, object]]:
     try:
         with zipfile.ZipFile(archive_path) as archive:
             csv_files = [name for name in archive.namelist() if name.casefold().endswith(".csv")]
             if len(csv_files) != 1:
-                raise RuntimeError("The bundled Kaggle dataset must contain exactly one CSV file.")
+                raise RuntimeError("The bundled scheme dataset must contain exactly one CSV file.")
             with archive.open(csv_files[0]) as source:
                 reader = csv.DictReader(io.TextIOWrapper(source, encoding="utf-8-sig", newline=""))
                 required = {
@@ -89,7 +89,7 @@ def load_kaggle_scheme_records(
                     "application_process", "documents", "source_url",
                 }
                 if not reader.fieldnames or not required.issubset(reader.fieldnames):
-                    raise RuntimeError("The bundled Kaggle dataset is missing required columns.")
+                    raise RuntimeError("The bundled scheme dataset is missing required columns.")
 
                 records: list[dict[str, object]] = []
                 for row in reader:
@@ -121,7 +121,7 @@ def load_kaggle_scheme_records(
                         "application_procedure": (row.get("application_process") or "").strip()[:3000],
                         "eligibility_criteria": eligibility[:3000],
                         "eligibility_notes": (
-                            "Unverified third-party Kaggle snapshot (2026-09-20). Verify eligibility, "
+                            "Unverified third-party dataset snapshot (2026-09-20). Verify eligibility, "
                             "benefit, documents, and that this HTTPS reference is the correct application "
                             f"site before publishing. Dataset eligibility text: {eligibility}"
                         )[:1000],
@@ -130,4 +130,36 @@ def load_kaggle_scheme_records(
                     })
                 return records
     except (OSError, zipfile.BadZipFile, csv.Error) as error:
-        raise RuntimeError(f"Could not read the bundled Kaggle scheme dataset at {archive_path}.") from error
+        raise RuntimeError(f"Could not read the bundled scheme dataset at {archive_path}.") from error
+
+
+def select_initial_publication_ids(
+    records: list[dict[str, object]],
+    limit: int | None = 500,
+) -> list[str]:
+    placeholder_documents = ["Confirm required documents on the official source"]
+    eligible = []
+    for record in records:
+        host = (urlsplit(str(record["source_url"])).hostname or "").casefold()
+        official_domain = host.endswith(".gov.in") or host.endswith(".nic.in")
+        complete_details = (
+            len(str(record["summary"])) >= 50
+            and len(str(record["benefit"])) >= 20
+            and len(str(record["eligibility_criteria"])) >= 30
+            and len(str(record["application_procedure"])) >= 30
+            and record["documents"] != placeholder_documents
+        )
+        if official_domain and complete_details:
+            eligible.append(record)
+
+    if limit is not None and len(eligible) < limit:
+        raise RuntimeError(
+            f"The bundled dataset has only {len(eligible)} schemes meeting the initial publication checks; "
+            f"{limit} are required."
+        )
+
+    eligible.sort(
+        key=lambda record: hashlib.sha256(str(record["id"]).encode("utf-8")).digest()
+    )
+    selected = eligible if limit is None else eligible[:limit]
+    return [str(record["id"]) for record in selected]

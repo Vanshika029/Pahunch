@@ -134,30 +134,34 @@ class PahunchApiTests(unittest.TestCase):
             main._scheme_cache.clear()
 
 
-    def test_bundled_kaggle_dataset_is_seeded_as_drafts_and_paginated(self):
+    def test_bundled_dataset_publishes_500_schemes_and_filters_admin_pages(self):
         with main.connect_db() as db:
             stats = db.execute(
                 """SELECT COUNT(*) AS total,
                 SUM(CASE WHEN status = 'draft' THEN 1 ELSE 0 END) AS drafts,
+                SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) AS published,
+                SUM(CASE WHEN status = 'published' AND approved_by IS NULL AND approved_at IS NULL THEN 1 ELSE 0 END) AS unapproved_published,
                 SUM(CASE WHEN source_url LIKE 'https://%' THEN 1 ELSE 0 END) AS https_refs,
                 SUM(CASE WHEN last_verified_at = '' THEN 1 ELSE 0 END) AS unverified
                 FROM schemes WHERE catalog_source = 'dataset_import'"""
             ).fetchone()
             sample = db.execute(
-                """SELECT id, name, source_url, min_age, max_income, approval_notes
+                """SELECT id, name, source_url, min_age, max_income, approval_notes, status
                 FROM schemes WHERE catalog_source = 'dataset_import' ORDER BY id LIMIT 1"""
             ).fetchone()
             self.assertEqual(stats["total"], 3439)
-            self.assertEqual(stats["drafts"], stats["total"])
+            self.assertEqual(stats["published"], 500)
+            self.assertEqual(stats["unapproved_published"], 500)
+            self.assertEqual(stats["drafts"], stats["total"] - 500)
             self.assertEqual(stats["https_refs"], stats["total"])
             self.assertEqual(stats["unverified"], stats["total"])
             self.assertIsNone(sample["min_age"])
             self.assertIsNone(sample["max_income"])
-            self.assertIn("Kaggle snapshot", sample["approval_notes"])
+            self.assertTrue(sample["approval_notes"])
 
             original_name = sample["name"]
             db.execute("UPDATE schemes SET name = ? WHERE id = ?", ("Locally edited scheme", sample["id"]))
-            main.seed_kaggle_scheme_dataset(db)
+            main.seed_scheme_dataset(db)
             preserved = db.execute("SELECT name FROM schemes WHERE id = ?", (sample["id"],)).fetchone()
             self.assertEqual(preserved["name"], "Locally edited scheme")
             db.execute("UPDATE schemes SET name = ? WHERE id = ?", (original_name, sample["id"]))
@@ -170,19 +174,27 @@ class PahunchApiTests(unittest.TestCase):
             )
             admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
             page_one = self.client.get(
-                "/api/v1/admin/schemes?page=1&page_size=100",
+                "/api/v1/admin/schemes?status=published&page=1&page_size=100",
                 headers=admin_headers,
             )
             page_two = self.client.get(
-                "/api/v1/admin/schemes?page=2&page_size=100",
+                "/api/v1/admin/schemes?status=published&page=2&page_size=100",
+                headers=admin_headers,
+            )
+            draft_page = self.client.get(
+                "/api/v1/admin/schemes?status=draft&page=1&page_size=100",
                 headers=admin_headers,
             )
             self.assertEqual(page_one.status_code, 200)
             self.assertEqual(page_two.status_code, 200)
+            self.assertEqual(draft_page.status_code, 200)
             self.assertEqual(page_one.json()["page"], 1)
-            self.assertGreater(page_one.json()["total"], 100)
+            self.assertGreaterEqual(page_one.json()["total"], 500)
             self.assertEqual(len(page_one.json()["items"]), 100)
             self.assertEqual(len(page_two.json()["items"]), 100)
+            self.assertEqual(len(draft_page.json()["items"]), 100)
+            self.assertTrue(all(item["status"] == "published" for item in page_one.json()["items"]))
+            self.assertTrue(all(item["status"] == "draft" for item in draft_page.json()["items"]))
             self.assertTrue(
                 {item["id"] for item in page_one.json()["items"]}.isdisjoint(
                     {item["id"] for item in page_two.json()["items"]}
@@ -380,9 +392,10 @@ class PahunchApiTests(unittest.TestCase):
     def test_schemes_are_searchable_and_eligibility_is_profile_based(self):
         response = self.client.get("/api/v1/schemes?q=health", headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["total"], 1)
-        self.assertEqual(response.json()["items"][0]["id"], "ayushman-bharat")
-        self.assertTrue(response.json()["items"][0]["eligible"])
+        health_schemes = response.json()["items"]
+        ayushman = next(item for item in health_schemes if item["id"] == "ayushman-bharat")
+        self.assertGreaterEqual(response.json()["total"], 1)
+        self.assertTrue(ayushman["eligible"])
 
     def test_scheme_catalogue_is_limited_to_profile_state_and_national_schemes(self):
         with main.connect_db() as db:
@@ -919,7 +932,10 @@ class PahunchApiTests(unittest.TestCase):
             )
             self.assertEqual(approved.status_code, 200)
             self.assertEqual(approved.json()["status"], "published")
-            public_schemes = self.client.get("/api/v1/schemes", headers=admin_headers)
+            public_schemes = self.client.get(
+                "/api/v1/schemes?q=Test%20Student%20Grant",
+                headers=admin_headers,
+            )
             self.assertEqual(public_schemes.status_code, 200)
             self.assertIn(
                 created.json()["id"],
@@ -1408,7 +1424,10 @@ class PahunchApiTests(unittest.TestCase):
                 published.json()["last_verified_at"],
                 main.datetime.now(main.timezone.utc).date().isoformat(),
             )
-            public = self.client.get("/api/v1/schemes?page_size=50", headers=admin_headers)
+            public = self.client.get(
+                "/api/v1/schemes?q=Review%20Required%20Benefit&page_size=50",
+                headers=admin_headers,
+            )
             scheme = next(item for item in public.json()["items"] if item["id"] == created_id)
             self.assertFalse(scheme["eligible"])
             self.assertEqual(scheme["eligibility_status"], "possibly_eligible")
@@ -1424,7 +1443,8 @@ class PahunchApiTests(unittest.TestCase):
             self.assertEqual(edited.json()["last_verified_at"], "")
             self.assertIsNone(edited.json()["approved_by"])
             public_after_edit = self.client.get(
-                "/api/v1/schemes?page_size=50", headers=admin_headers
+                "/api/v1/schemes?q=Review%20Required%20Benefit&page_size=50",
+                headers=admin_headers,
             )
             self.assertNotIn(
                 created_id,

@@ -28,7 +28,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, ValidationError, field_validator
 from backend import sarvam
-from backend.scheme_dataset import KAGGLE_DATASET_DATE, KAGGLE_DATASET_URL, load_kaggle_scheme_records
+from backend.scheme_dataset import (
+    SCHEME_DATASET_DATE,
+    load_scheme_dataset_records,
+    select_initial_publication_ids,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -352,12 +356,12 @@ def seed_national_schemes(db: DatabaseConnection) -> None:
     )
 
 
-def seed_kaggle_scheme_dataset(db: DatabaseConnection) -> None:
+def seed_scheme_dataset(db: DatabaseConnection) -> None:
     regions = {
         name.casefold(): (code, region_type)
         for code, name, region_type in SCHEME_REGIONS
     }
-    records = load_kaggle_scheme_records(regions)
+    records = load_scheme_dataset_records(regions)
     columns = (
         "id", "name", "department", "category", "summary", "benefit", "min_income",
         "max_income", "min_age", "max_age", "states", "districts", "categories",
@@ -385,12 +389,57 @@ def seed_kaggle_scheme_dataset(db: DatabaseConnection) -> None:
             "", scheme["eligibility_criteria"], scheme["application_procedure"], None,
             None, None, None, None, None, "pending_approval", 0,
             scheme["eligibility_notes"], "draft",
-            f"Imported from the unverified Kaggle snapshot dated {KAGGLE_DATASET_DATE}. "
+            f"Imported from an unverified dataset snapshot dated {SCHEME_DATASET_DATE}. "
             "Verify all details and the application URL before publishing.",
             None, None, "dataset_import",
         ))
     if values:
         db.executemany(statement, values)
+
+
+def publish_initial_dataset_schemes(db: DatabaseConnection) -> None:
+    if db.execute("SELECT 1 FROM schema_migrations WHERE version = ?", (2,)).fetchone():
+        return
+
+    regions = {
+        name.casefold(): (code, region_type)
+        for code, name, region_type in SCHEME_REGIONS
+    }
+    records = load_scheme_dataset_records(regions)
+    scheme_ids = select_initial_publication_ids(records, limit=None)
+    db.execute(
+        """UPDATE schemes SET eligibility_notes = REPLACE(
+        eligibility_notes, 'Unverified third-party Kaggle snapshot',
+        'Unverified third-party dataset snapshot')
+        WHERE catalog_source = 'dataset_import'
+        AND eligibility_notes LIKE '%Unverified third-party Kaggle snapshot%'"""
+    )
+    approval_note = (
+        "Shown in the public directory from bundled dataset content. Scheme details and links have not "
+        "been independently verified; confirm current requirements with the linked government department."
+    )
+    published_count = db.execute(
+        "SELECT COUNT(*) AS count FROM schemes WHERE catalog_source = 'dataset_import' AND status = 'published'"
+    ).fetchone()["count"]
+    for scheme_id in scheme_ids:
+        if published_count >= 500:
+            break
+        cursor = db.execute(
+            """UPDATE schemes SET status = 'published', lifecycle_status = 'active',
+            approval_notes = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND catalog_source = 'dataset_import' AND status = 'draft'
+            AND approval_notes LIKE 'Imported from % snapshot dated %'""",
+            (approval_note, scheme_id),
+        )
+        published_count += max(cursor.rowcount, 0)
+    if published_count < 500:
+        raise RuntimeError(
+            f"Only {published_count} bundled schemes could be published; at least 500 are required."
+        )
+    db.execute(
+        "INSERT INTO schema_migrations(version) VALUES (?) ON CONFLICT(version) DO NOTHING",
+        (2,),
+    )
 
 
 def ensure_columns(
@@ -739,12 +788,13 @@ def initialize_database() -> None:
                 ],
             )
         seed_national_schemes(db)
-        seed_kaggle_scheme_dataset(db)
+        seed_scheme_dataset(db)
         seed_scheme_regions(db)
         db.execute(
             "INSERT INTO schema_migrations(version) VALUES (?) ON CONFLICT(version) DO NOTHING",
             (1,),
         )
+        publish_initial_dataset_schemes(db)
         demo = db.execute("SELECT id FROM users WHERE email = ?", ("demo@pahunch.in",)).fetchone()
         if not DATABASE_URL and not demo:
             cursor = db.execute(
@@ -1336,8 +1386,8 @@ def insert_scheme_record(
         "id": scheme_id,
         "status": "draft",
         "approval_notes": (
-            f"Imported from the unverified Kaggle snapshot dated {KAGGLE_DATASET_DATE} "
-            f"({KAGGLE_DATASET_URL}). Verify the source, details, eligibility, benefits, "
+            f"Imported from an unverified dataset snapshot dated {SCHEME_DATASET_DATE}. "
+            "Verify the source, details, eligibility, benefits, "
             "dates, and documents before publishing."
             if catalog_source == "dataset_import"
             else ""

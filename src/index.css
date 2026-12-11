@@ -830,6 +830,25 @@ a { color: inherit; }
 .admin-status-tag.status-inactive { background: #eef1ef; color: #64716a; }
 .admin-review-warning { color: #8a4d25; font-size: 0.72rem; line-height: 1.4; }
 .admin-review-empty { padding: 0.75rem; border: 1px dashed #dce6de; border-radius: 8px; color: #718078; font-size: 0.8rem; text-align: center; }
+.review-scheme-list { display: grid; gap: 0.8rem; }
+.review-scheme-card { display: grid; gap: 0.75rem; padding: 1rem; border: 1px solid #e3e9e4; border-radius: 12px; background: #fff; }
+.review-scheme-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; }
+.review-scheme-header h3 { margin: 0; color: #2e4739; font: 700 1rem 'Manrope', sans-serif; }
+.review-scheme-header p { margin: 0.25rem 0 0; color: #647168; font-size: 0.78rem; }
+.review-source-badge { flex: 0 0 auto; padding: 0.22rem 0.5rem; border: 1px solid; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
+.review-scheme-summary { margin: 0; color: #394c40; font-size: 0.84rem; line-height: 1.5; }
+.review-scheme-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.7rem; margin: 0; }
+.review-scheme-details div { min-width: 0; }
+.review-scheme-details dt, .review-reference strong { color: #53645b; font-size: 0.72rem; font-weight: 700; }
+.review-scheme-details dd { margin: 0.2rem 0 0; color: #394c40; font-size: 0.78rem; line-height: 1.45; }
+.review-reference { display: grid; gap: 0.25rem; padding: 0.7rem; border: 1px solid #f1dfc2; border-radius: 8px; background: #fffaf1; }
+.review-reference a { display: inline-flex; align-items: center; gap: 0.35rem; min-width: 0; color: #8a4d25; font-size: 0.77rem; overflow-wrap: anywhere; }
+.review-verification-note { margin: 0; color: #8a4d25; font-size: 0.75rem; line-height: 1.45; }
+.review-scheme-actions { display: flex; flex-wrap: wrap; gap: 0.55rem; }
+.review-delete-button { color: #985044; }
+.scheme-unverified-notice { margin: 0.25rem 0 1rem; padding: 0.8rem 0.9rem; border: 1px solid #f1dfc2; border-radius: 9px; background: #fffaf1; color: #7c481f; }
+.scheme-unverified-notice strong { font-size: 0.82rem; }
+.scheme-unverified-notice p { margin: 0.25rem 0 0; font-size: 0.78rem; line-height: 1.45; }
 
 @media (max-width: 600px) {
   .topbar-actions { gap: 7px; }
@@ -842,5 +861,7 @@ a { color: inherit; }
   .admin-section-tabs { width: 100%; }
   .admin-section-tabs button { flex: 1 0 auto; }
   .admin-scheme-form { grid-template-columns: 1fr; }
+  .review-scheme-details { grid-template-columns: 1fr; }
+  .review-scheme-header { flex-direction: column; }
   .admin-field-wide, .admin-form-actions { grid-column: 1; }
 }

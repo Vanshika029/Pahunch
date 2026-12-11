@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { localTranslations } from './translations'
 import {
-  ArrowDownUp, ArrowRight, BadgeCheck, Bell, BookOpenCheck, Check,
+  ArrowDownUp, ArrowRight, BadgeCheck, BookOpenCheck, Check,
   CheckCircle2, ChevronDown, ChevronRight, CircleHelp,
   HeartHandshake, Landmark, LayoutDashboard, LogOut, Menu, MessageCircle,
   Mic, Search, Send, ShieldCheck, Sparkles, UserRound, Volume2, X, Languages,
@@ -400,6 +400,10 @@ function SchemeModal({ scheme, onClose, language = 'en', token, isVolunteer = fa
           <h2 id="scheme-title">{localized.name}</h2>
           <p>{localized.summary}</p>
         </div>
+        {scheme.catalog_source === 'dataset_import' && <div className="scheme-unverified-notice" role="note">
+          <strong>{text('Imported information — not independently verified', 'आयातित जानकारी — स्वतंत्र रूप से सत्यापित नहीं')}</strong>
+          <p>{text('Confirm eligibility, benefits, documents, and application dates with the linked government department before acting.', 'कार्रवाई से पहले पात्रता, लाभ, दस्तावेज़ और आवेदन तिथियों की पुष्टि संबंधित सरकारी विभाग से करें।')}</p>
+        </div>}
         <div className="detail-benefit"><span>{tr('Benefit', language)}</span><strong>{localized.benefit}</strong></div>
         <div className="detail-documents">
           <h3>{text('Required documents', 'आवश्यक दस्तावेज़')}</h3>
@@ -1171,7 +1175,7 @@ function schemeSourceBadge(scheme, language) {
     return { label: tr('Curated catalogue', language), tone: '#e0f2fe', text: '#0f172a', border: '#93c5fd' }
   }
   if (scheme.catalog_source === 'dataset_import') {
-    return { label: tr('Kaggle dataset · review required', language), tone: '#f3e8ff', text: '#581c87', border: '#d8b4fe' }
+    return { label: tr('Imported data · unverified', language), tone: '#fff7ed', text: '#9a3412', border: '#fdba74' }
   }
   return { label: tr('Manual entry', language), tone: '#ecfdf5', text: '#14532d', border: '#86efac' }
 }
@@ -1348,27 +1352,22 @@ function AdminConsole({ token, schemes, profiles, auditLogs, schemePage, totalSc
     inactive: { label: text('Inactive', 'अक्रिय'), color: '#6b7280' },
   }
   const schemeCounts = schemeStatusCounts || {}
-  const queue = schemes.filter(scheme => ['draft', 'rejected', 'inactive'].includes(scheme.status))
 
   return (
     <section className="admin-console">
       <div className="admin-metrics" aria-label="Admin summary metrics">
         <div className="admin-metric admin-metric-primary">
           <span>{text('Published', 'प्रकाशित')}</span>
-          <strong>{schemeCounts.published}</strong>
+          <strong>{schemeCounts.published || 0}</strong>
         </div>
         <div className="admin-metric admin-metric-amber">
-          <span>{text('Drafts', 'प्रारूप')}</span>
-          <strong>{schemeCounts.draft}</strong>
-        </div>
-        <div className="admin-metric admin-metric-slate">
-          <span>{text('Queue', 'कतार')}</span>
-          <strong>{(schemeCounts.draft || 0) + (schemeCounts.rejected || 0) + (schemeCounts.inactive || 0)}</strong>
+          <span>{text('Pending review', 'समीक्षा लंबित')}</span>
+          <strong>{schemeCounts.draft || 0}</strong>
         </div>
       </div>
       <nav className="admin-section-tabs" aria-label={text('Scheme administration sections', 'योजना प्रशासन अनुभाग')}>
         <button type="button" className={adminSection === 'catalog' ? 'active' : ''} aria-current={adminSection === 'catalog' ? 'page' : undefined} onClick={() => setAdminSection('catalog')}>
-          <Landmark size={16} /> {text('Scheme catalogue', 'योजना सूची')}
+          <Landmark size={16} /> {text('Scheme management', 'योजना प्रबंधन')}
         </button>
 
         <button type="button" className={adminSection === 'users' ? 'active' : ''} aria-current={adminSection === 'users' ? 'page' : undefined} onClick={() => setAdminSection('users')}>
@@ -1381,7 +1380,7 @@ function AdminConsole({ token, schemes, profiles, auditLogs, schemePage, totalSc
       </div>}
       <div className="admin-panel">
         {adminSection === 'catalog' && <>
-        <div className="admin-panel-heading admin-schemes-heading"><div><span className="eyebrow">{text('SCHEME CATALOGUE', 'योजना सूची')}</span><h2><Landmark size={19} /> {text('Manage schemes', 'योजनाएँ प्रबंधित करें')}</h2><p>{tr('Browse the bundled September 2026 Kaggle snapshot and review every imported draft before publishing. The dataset is community-maintained, not an official government publication.', language)}</p></div><div className="admin-scheme-actions"><button className="button button-outline" type="button" onClick={() => { setImportOpen(value => !value); setFormOpen(false); setError('') }}>{text('Import JSON dataset', 'JSON डेटासेट आयात करें')}</button><button className="button button-primary" type="button" onClick={() => { setImportOpen(false); setEditingId(null); setForm(emptyForm); setFormOpen(value => !value); setError('') }}><Plus size={16} /> {tr('Add a scheme', language)}</button></div></div>
+        <div className="admin-panel-heading admin-schemes-heading"><div><span className="eyebrow">{text('PUBLISHED SCHEMES', 'प्रकाशित योजनाएँ')}</span><h2><Landmark size={19} /> {text('Scheme management', 'योजना प्रबंधन')}</h2><p>{tr('Only published schemes appear here. Editing a scheme sends it back to the Review Queue.', language)}</p></div><div className="admin-scheme-actions"><button className="button button-outline" type="button" onClick={() => { setImportOpen(value => !value); setFormOpen(false); setError('') }}>{text('Import JSON dataset', 'JSON डेटासेट आयात करें')}</button><button className="button button-primary" type="button" onClick={() => { setImportOpen(false); setEditingId(null); setForm(emptyForm); setFormOpen(value => !value); setError('') }}><Plus size={16} /> {tr('Add a scheme', language)}</button></div></div>
         <div className="admin-status-cards">
           {Object.entries(statusMeta).map(([status, meta]) => (
             <div className={`admin-status-card status-card-${status}`} key={status}>
@@ -1453,45 +1452,15 @@ function AdminConsole({ token, schemes, profiles, auditLogs, schemePage, totalSc
   )
 }
 
-function ReviewQueuePanel({ token, schemes, auditLogs, schemePage, totalSchemes, onPageChange, onReviewed, language = 'en' }) {
-  const [selectedId, setSelectedId] = useState(null)
-  const [reviewAction, setReviewAction] = useState('approve')
-  const [reviewNotes, setReviewNotes] = useState('')
+function ReviewQueuePanel({ token, schemes, schemePage, totalSchemes, onPageChange, onReviewed, language = 'en' }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-
-
-
   const text = english => tr(english, language)
-  const queue = (schemes || []).filter(scheme => ['draft', 'rejected', 'inactive'].includes(scheme.status))
+  const queue = (schemes || []).filter(scheme => scheme.status === 'draft')
 
-
-
-
-
-
-  async function saveReview(scheme) {
-    if (!scheme) return
-    try {
-      setBusy(true)
-      setError('')
-      await request(`/admin/schemes/${scheme.id}/review`, {
-        method: 'POST',
-        body: JSON.stringify({ action: reviewAction, notes: reviewNotes }),
-      }, token)
-      setSelectedId(null)
-      setReviewNotes('')
-      setReviewAction('publish')
-      onReviewed?.()
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function approveScheme(scheme) {
+  async function publishScheme(scheme) {
+    if (!window.confirm(text(`Publish ${scheme.name}? It will become visible in the public directory.`, `${scheme.name} प्रकाशित करें? यह सार्वजनिक सूची में दिखाई देगी।`))) return
     try {
       setBusy(true)
       setError('')
@@ -1507,80 +1476,66 @@ function ReviewQueuePanel({ token, schemes, auditLogs, schemePage, totalSchemes,
     }
   }
 
+  async function deleteDraft(scheme) {
+    if (!window.confirm(text(`Delete draft "${scheme.name}"? This cannot be undone.`, `"${scheme.name}" प्रारूप हटाएँ? इसे वापस नहीं किया जा सकता।`))) return
+    try {
+      setBusy(true)
+      setError('')
+      await request(`/admin/schemes/${scheme.id}`, { method: 'DELETE' }, token)
+      onReviewed?.()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <section className="admin-console">
       <div className="admin-panel" style={{ width: '100%' }}>
         <div className="admin-panel-heading admin-schemes-heading">
           <div>
             <span className="eyebrow">{text('REVIEW QUEUE', 'समीक्षा कतार')}</span>
-            <h2><CheckCircle2 size={19} /> {text('Scheme drafts', 'योजना प्रारूप')}</h2>
-            <p>{text('Check every imported detail and official application URL before publishing a scheme.', 'योजना प्रकाशित करने से पहले सभी आयातित विवरण और आधिकारिक आवेदन URL जाँचें।')}</p>
+            <h2><CheckCircle2 size={19} /> {text('Pending schemes', 'लंबित योजनाएँ')}</h2>
+            <p>{text('Review each scheme and its reference before publishing or deleting it.', 'प्रकाशित या हटाने से पहले हर योजना और उसके संदर्भ की जाँच करें।')}</p>
           </div>
+          <strong className="review-count">{totalSchemes}</strong>
         </div>
         {error && <div className="alert alert-error" role="alert"><CircleHelp size={16} />{error}</div>}
-        <div style={{ display: 'grid', gap: '0.9rem' }}>
+        <div className="review-scheme-list">
           {queue.length ? queue.map(scheme => {
             const sourceBadge = schemeSourceBadge(scheme, language)
             return (
-            <div key={scheme.id} style={{ background: '#fff', border: '1px solid #e5e7eb', borderRadius: '0.9rem', padding: '1rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '1rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: '1.05rem' }}>{scheme.name}</div>
-                  <div style={{ color: '#4b5563', fontSize: '0.82rem' }}>{scheme.department} · {scheme.category}</div>
+              <article className="review-scheme-card" key={scheme.id}>
+                <header className="review-scheme-header">
+                  <div>
+                    <h3>{scheme.name}</h3>
+                    <p>{scheme.department} · {scheme.category}</p>
+                  </div>
+                  <span className="review-source-badge" style={{ background: sourceBadge.tone, color: sourceBadge.text, borderColor: sourceBadge.border }}>{sourceBadge.label}</span>
+                </header>
+                <p className="review-scheme-summary">{scheme.summary}</p>
+                <dl className="review-scheme-details">
+                  <div><dt>{text('Benefit', 'लाभ')}</dt><dd>{scheme.benefit || '—'}</dd></div>
+                  <div><dt>{text('Eligibility', 'पात्रता')}</dt><dd>{scheme.eligibility_criteria || text('Review the official requirements.', 'आधिकारिक आवश्यकताएँ जाँचें।')}</dd></div>
+                  <div><dt>{text('Application', 'आवेदन')}</dt><dd>{scheme.application_procedure || scheme.window_notes || text('Check the official reference for current steps.', 'वर्तमान चरणों के लिए आधिकारिक संदर्भ देखें।')}</dd></div>
+                  <div><dt>{text('Documents', 'दस्तावेज़')}</dt><dd>{(scheme.documents || []).join(', ') || '—'}</dd></div>
+                </dl>
+                <div className="review-reference">
+                  <strong>{text('Official site / reference', 'आधिकारिक वेबसाइट / संदर्भ')}</strong>
+                  {scheme.source_url
+                    ? <a href={scheme.source_url} target="_blank" rel="noopener noreferrer">{scheme.source_url} <ExternalLink size={14} /></a>
+                    : <span>{text('No reference provided', 'कोई संदर्भ उपलब्ध नहीं')}</span>}
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <span style={{ display: 'inline-flex', padding: '0.2rem 0.5rem', borderRadius: 999, background: sourceBadge.tone, color: sourceBadge.text, border: `1px solid ${sourceBadge.border}`, fontSize: '0.68rem', fontWeight: 700 }}>{sourceBadge.label}</span>
-                  <span style={{ display: 'inline-block', padding: '0.35rem 0.7rem', borderRadius: 999, background: '#f59e0b', color: '#fff', fontWeight: 600, fontSize: '0.72rem' }}>{text('Pending', 'लंबित')}</span>
+                <p className="review-verification-note">{text('Verify scheme details, eligibility, benefits, documents, and the application link before publishing.', 'प्रकाशित करने से पहले योजना का विवरण, पात्रता, लाभ, दस्तावेज़ और आवेदन लिंक सत्यापित करें।')}</p>
+                <div className="review-scheme-actions">
+                  <button className="button button-primary" type="button" onClick={() => publishScheme(scheme)} disabled={busy}>{busy ? text('Saving…', 'सहेजा जा रहा है…') : text('Publish after review', 'समीक्षा के बाद प्रकाशित करें')}</button>
+                  <button className="button button-outline review-delete-button" type="button" onClick={() => deleteDraft(scheme)} disabled={busy}><Trash2 size={15} /> {text('Delete draft', 'प्रारूप हटाएँ')}</button>
                 </div>
-              </div>
-              <p style={{ margin: '0.7rem 0 0.9rem', color: '#374151' }}>{scheme.summary}</p>
-              <p style={{ margin: '0 0 0.5rem', color: '#4b5563', fontSize: '0.85rem' }}>
-                {text('Application window', 'आवेदन अवधि')}: {scheme.application_status || 'not stated'}{scheme.window_notes ? ` — ${scheme.window_notes}` : ''}
-              </p>
-              {scheme.eligibility_notes && <p style={{ margin: '0 0 0.5rem', color: '#4b5563', fontSize: '0.85rem' }}>{text('Eligibility verification needed', 'पात्रता जाँच आवश्यक')}: {scheme.eligibility_notes}</p>}
-              {scheme.source_url && <p style={{ margin: '0 0 0.75rem', color: '#92400e', fontSize: '0.82rem' }}>{text('Unverified dataset reference — check it before publishing', 'असत्यापित डेटासेट संदर्भ — प्रकाशित करने से पहले जाँचें')}: <a href={scheme.source_url} target="_blank" rel="noopener noreferrer">{text('Open reference', 'संदर्भ खोलें')}</a></p>}
-              <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
-                <button className="button button-outline" type="button" onClick={() => setSelectedId(selectedId === scheme.id ? null : scheme.id)}>{selectedId === scheme.id ? text('Close', 'बंद करें') : text('Review', 'समीक्षा')}</button>
-                <button className="button button-primary" type="button" onClick={() => approveScheme(scheme)} disabled={busy}>{text('Approve & publish', 'स्वीकृत करके प्रकाशित करें')}</button>
-              </div>
-              {selectedId === scheme.id && (
-                <div style={{ marginTop: '0.9rem', display: 'grid', gap: '0.5rem', background: '#f8fafc', border: '1px solid #e5e7eb', padding: '0.75rem', borderRadius: '0.75rem' }}>
-                  <select value={reviewAction} onChange={event => setReviewAction(event.target.value)}>
-                    <option value="publish">{text('Publish', 'प्रकाशित करें')}</option>
-                    <option value="approve">{text('Approve & publish', 'स्वीकृत करके प्रकाशित करें')}</option>
-                    <option value="reject">{text('Reject', 'अस्वीकृत करें')}</option>
-                    <option value="deactivate">{text('Deactivate', 'अक्रिय करें')}</option>
-                  </select>
-                  <textarea value={reviewNotes} onChange={event => setReviewNotes(event.target.value)} rows={3} placeholder={text('Review notes…', 'समीक्षा नोट…')} />
-                  <button className="button button-primary" type="button" onClick={() => saveReview(scheme)} disabled={busy}>{busy ? text('Saving…', 'सहेजा जा रहा है…') : text('Save review', 'समीक्षा सहेजें')}</button>
-                </div>
-              )}
-            </div>
+              </article>
           )}) : <div className="admin-empty">{text('No schemes are waiting for review.', 'समीक्षा के लिए कोई योजना लंबित नहीं है।')}</div>}
         </div>
         <SchemePagination page={schemePage} total={totalSchemes} onChange={onPageChange} language={language} />
-      </div>
-
-
-
-      <div className="admin-panel" style={{ marginTop: '1rem' }}>
-        <div className="admin-panel-heading">
-          <div>
-            <span className="eyebrow">{text('ACTIVITY FEED', 'गतिविधि फीड')}</span>
-            <h2><Bell size={19} /> {text('Recent audit log', 'हाल की ऑडिट लॉग')}</h2>
-          </div>
-        </div>
-        <div style={{ display: 'grid', gap: '0.5rem' }}>
-          {(auditLogs || []).length ? (auditLogs || []).slice(0, 8).map(entry => (
-            <div key={entry.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem', background: '#fff', border: '1px solid #e5e7eb', borderRadius: '0.75rem', padding: '0.7rem 0.8rem' }}>
-              <div>
-                <div style={{ fontWeight: 600 }}>{entry.action_type} · {entry.entity_type}</div>
-                <div style={{ color: '#4b5563', fontSize: '0.8rem' }}>{entry.actor_name || 'System'} · {entry.entity_id}</div>
-              </div>
-              <div style={{ color: '#6b7280', fontSize: '0.78rem', whiteSpace: 'nowrap' }}>{entry.created_at ? new Date(entry.created_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'}</div>
-            </div>
-          )) : <p className="admin-empty">{text('No audit activity yet.', 'अभी कोई ऑडिट गतिविधि नहीं है।')}</p>}
-        </div>
       </div>
     </section>
   )
@@ -1598,9 +1553,12 @@ function App() {
   const [page, setPage] = useState('overview')
   const [profile, setProfile] = useState({ age: '', annual_income: '', state: '', category: '', gender: '' })
   const [schemes, setSchemes] = useState([])
-  const [adminSchemes, setAdminSchemes] = useState([])
-  const [adminSchemesPage, setAdminSchemesPage] = useState(1)
-  const [adminSchemesTotal, setAdminSchemesTotal] = useState(0)
+  const [adminPublishedSchemes, setAdminPublishedSchemes] = useState([])
+  const [adminPublishedPage, setAdminPublishedPage] = useState(1)
+  const [adminPublishedTotal, setAdminPublishedTotal] = useState(0)
+  const [adminReviewSchemes, setAdminReviewSchemes] = useState([])
+  const [adminReviewPage, setAdminReviewPage] = useState(1)
+  const [adminReviewTotal, setAdminReviewTotal] = useState(0)
   const [adminSchemeStatusCounts, setAdminSchemeStatusCounts] = useState({})
   const [adminProfiles, setAdminProfiles] = useState([])
   const [volunteerApplications, setVolunteerApplications] = useState([])
@@ -1666,15 +1624,23 @@ function App() {
           : Promise.resolve({ items: [] }),
       ]
       if (me.role === 'admin') {
-        tasks.push(request('/admin/profiles', {}, authToken), request(`/admin/schemes?page=${adminSchemesPage}&page_size=100`, {}, authToken), request('/admin/audit-logs?limit=20', {}, authToken), request('/admin/volunteer-applications', {}, authToken))
+        tasks.push(
+          request('/admin/profiles', {}, authToken),
+          request(`/admin/schemes?status=published&page=${adminPublishedPage}&page_size=100`, {}, authToken),
+          request('/admin/audit-logs?limit=20', {}, authToken),
+          request('/admin/volunteer-applications', {}, authToken),
+          request(`/admin/schemes?status=draft&page=${adminReviewPage}&page_size=100`, {}, authToken),
+        )
       }
       const results = await Promise.all(tasks)
-      const [catalogue, adminProfilesResult, adminSchemesResult, auditLogsResult, volunteerApplicationsResult] = results
+      const [catalogue, adminProfilesResult, adminPublishedResult, auditLogsResult, volunteerApplicationsResult, adminReviewResult] = results
       setSchemes(catalogue.items)
       setAdminProfiles(adminProfilesResult?.items || [])
-      setAdminSchemes(adminSchemesResult?.items || [])
-      setAdminSchemesTotal(adminSchemesResult?.total || 0)
-      setAdminSchemeStatusCounts(adminSchemesResult?.status_counts || {})
+      setAdminPublishedSchemes(adminPublishedResult?.items || [])
+      setAdminPublishedTotal(adminPublishedResult?.total || 0)
+      setAdminReviewSchemes(adminReviewResult?.items || [])
+      setAdminReviewTotal(adminReviewResult?.total || 0)
+      setAdminSchemeStatusCounts(adminPublishedResult?.status_counts || {})
       setAuditLogs(auditLogsResult?.items || [])
       setVolunteerApplications(volunteerApplicationsResult?.items || [])
       if (me.role === 'admin') {
@@ -1691,7 +1657,7 @@ function App() {
     } finally {
       setLoading(false)
     }
-  }, [token, adminSchemesPage])
+  }, [token, adminPublishedPage, adminReviewPage])
 
   useEffect(() => { if (token) refresh(token) }, [token, refresh])
   useEffect(() => {
@@ -1699,11 +1665,16 @@ function App() {
     let active = true
     const syncSchemeOperations = async () => {
       try {
-        const schemesResult = await request(`/admin/schemes?page=${adminSchemesPage}&page_size=100`, {}, token)
+        const [publishedResult, reviewResult] = await Promise.all([
+          request(`/admin/schemes?status=published&page=${adminPublishedPage}&page_size=100`, {}, token),
+          request(`/admin/schemes?status=draft&page=${adminReviewPage}&page_size=100`, {}, token),
+        ])
         if (active) {
-          setAdminSchemes(schemesResult.items || [])
-          setAdminSchemesTotal(schemesResult.total || 0)
-          setAdminSchemeStatusCounts(schemesResult.status_counts || {})
+          setAdminPublishedSchemes(publishedResult.items || [])
+          setAdminPublishedTotal(publishedResult.total || 0)
+          setAdminReviewSchemes(reviewResult.items || [])
+          setAdminReviewTotal(reviewResult.total || 0)
+          setAdminSchemeStatusCounts(publishedResult.status_counts || {})
         }
       } catch (syncError) {
         if (active) {
@@ -1717,7 +1688,7 @@ function App() {
       active = false
       window.clearInterval(intervalId)
     }
-  }, [token, user?.role, page, adminSchemesPage])
+  }, [token, user?.role, page, adminPublishedPage, adminReviewPage])
   useEffect(() => {
     if (user?.volunteer_status === 'approved' && page === 'volunteer-help') {
       setPage('volunteer')
@@ -1790,7 +1761,7 @@ function App() {
     .filter(scheme => scheme.eligible)
     .sort((left, right) => (right.eligibility_matches?.length || 0) - (left.eligibility_matches?.length || 0))
   const pendingReviewCount = isAdmin
-    ? (adminSchemeStatusCounts.draft || 0) + (adminSchemeStatusCounts.rejected || 0) + (adminSchemeStatusCounts.inactive || 0)
+    ? adminSchemeStatusCounts.draft || 0
     : 0
   const isVolunteer = user?.volunteer_status === 'approved'
   const pendingVolunteerApplications = volunteerApplications.filter(application => application.status === 'pending').length
@@ -1798,7 +1769,7 @@ function App() {
   const navItems = isAdmin
     ? [
       { id: 'review', label: tr('Review queue', language), Icon: CheckCircle2, count: pendingReviewCount },
-      { id: 'admin', label: tr('Scheme management', language), Icon: Users },
+      { id: 'admin', label: tr('Scheme management', language), Icon: Landmark },
       { id: 'volunteers', label: tr('Volunteer applications', language), Icon: HeartHandshake, count: pendingVolunteerApplications },
       ...(isVolunteer
         ? [{ id: 'volunteer', label: tr('Volunteer desk', language), Icon: HeartHandshake }]
@@ -1883,8 +1854,50 @@ function App() {
             {page === 'volunteer-apply' && !isAdmin && <VolunteerApplicationPanel status={user?.volunteer_status} token={token} onStatusChange={volunteer_status => { setUser(current => current ? { ...current, volunteer_status } : current); if (volunteer_status === 'approved') setPage('volunteer') }} language={language} />}
             {page === 'volunteer' && isVolunteer && <VolunteerRequestsPanel token={token} currentUserId={user?.id} volunteerName={user?.full_name} language={language} />}
             {page === 'volunteers' && isAdmin && <VolunteerApplicationsPanel token={token} applications={volunteerApplications} onReviewed={() => { setNotice('Volunteer access updated.'); refresh() }} onRefresh={() => refresh()} language={language} />}
-            {page === 'review' && user?.role === 'admin' && <ReviewQueuePanel token={token} schemes={adminSchemes} schemePage={adminSchemesPage} totalSchemes={adminSchemesTotal} onPageChange={setAdminSchemesPage} auditLogs={auditLogs} onReviewed={() => { setNotice(language === 'hi' ? 'समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
-            {page === 'admin' && user?.role === 'admin' && <AdminConsole token={token} schemes={adminSchemes} profiles={adminProfiles} auditLogs={auditLogs} schemePage={adminSchemesPage} totalSchemes={adminSchemesTotal} schemeStatusCounts={adminSchemeStatusCounts} onPageChange={setAdminSchemesPage} onCreated={isEditing => { setAdminSchemesPage(1); setNotice(language === 'hi' ? (isEditing ? 'योजना बदल दी गई है और समीक्षा के लिए भेजी गई है।' : 'योजना जोड़ दी गई।') : (isEditing ? 'Scheme updated and sent for review.' : 'Scheme added to the catalogue.')); refresh() }} onImported={({ imported, skipped }) => { setAdminSchemesPage(1); setNotice(language === 'hi' ? (imported ? `${imported} योजनाएँ समीक्षा के लिए आयात हुईं; ${skipped} पहले से मौजूद थीं।` : 'कोई नई योजना नहीं मिली; मौजूदा रिकॉर्ड नहीं बदले।') : (imported ? `${imported} schemes imported as drafts for review; ${skipped} existing records were left unchanged.` : 'No new schemes found; existing records were left unchanged.')); refresh() }} onDeleted={(message, schemeId) => { setAdminSchemes(current => current.filter(scheme => scheme.id !== schemeId)); setNotice(message || (language === 'hi' ? 'योजना हटा दी गई।' : 'Scheme removed.')); refresh() }} onReviewed={() => { setNotice(language === 'hi' ? 'योजना की समीक्षा अपडेट हो गई।' : 'Review updated.'); refresh() }} language={language} />}
+            {page === 'review' && user?.role === 'admin' && <ReviewQueuePanel
+              token={token}
+              schemes={adminReviewSchemes}
+              schemePage={adminReviewPage}
+              totalSchemes={adminReviewTotal}
+              onPageChange={setAdminReviewPage}
+              onReviewed={() => {
+                setAdminReviewPage(1)
+                setAdminPublishedPage(1)
+                setNotice(language === 'hi' ? 'समीक्षा अपडेट हो गई।' : 'Review updated.')
+                refresh()
+              }}
+              language={language}
+            />}
+            {page === 'admin' && user?.role === 'admin' && <AdminConsole
+              token={token}
+              schemes={adminPublishedSchemes}
+              profiles={adminProfiles}
+              auditLogs={auditLogs}
+              schemePage={adminPublishedPage}
+              totalSchemes={adminPublishedTotal}
+              schemeStatusCounts={adminSchemeStatusCounts}
+              onPageChange={setAdminPublishedPage}
+              onCreated={isEditing => {
+                setAdminReviewPage(1)
+                setNotice(language === 'hi'
+                  ? (isEditing ? 'योजना बदल दी गई है और समीक्षा के लिए भेजी गई है।' : 'योजना जोड़ दी गई।')
+                  : (isEditing ? 'Scheme updated and sent for review.' : 'Scheme added to the catalogue.'))
+                refresh()
+              }}
+              onImported={({ imported, skipped }) => {
+                setAdminReviewPage(1)
+                setNotice(language === 'hi'
+                  ? (imported ? `${imported} योजनाएँ समीक्षा के लिए आयात हुईं; ${skipped} पहले से मौजूद थीं।` : 'कोई नई योजना नहीं मिली; मौजूदा रिकॉर्ड नहीं बदले।')
+                  : (imported ? `${imported} schemes imported as drafts for review; ${skipped} existing records were left unchanged.` : 'No new schemes found; existing records were left unchanged.'))
+                refresh()
+              }}
+              onDeleted={(message, schemeId) => {
+                setAdminPublishedSchemes(current => current.filter(scheme => scheme.id !== schemeId))
+                setNotice(message || (language === 'hi' ? 'योजना हटा दी गई।' : 'Scheme removed.'))
+                refresh()
+              }}
+              language={language}
+            />}
           </>}
           <footer className="page-footer"><span>© 2026 Pahunch <span>·</span> {tr('Made to make support easier to reach.', language)}</span>{!isAdmin && <button onClick={() => setAssistantOpen(true)}><CircleHelp size={14} /> {tr('Help & guidance', language)}</button>}<button className="footer-signout" onClick={signOut}><LogOut size={14} /> {tr('Sign out', language)}</button></footer>
         </div>
