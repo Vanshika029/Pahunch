@@ -2376,8 +2376,6 @@ def list_schemes(
     response: Response,
     q: str = Query(default="", max_length=120),
     category: str = Query(default="", max_length=50),
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=12, ge=1, le=50),
     sort: str = Query(default="featured", pattern="^(featured|name|deadline)$"),
     user: Any = Depends(current_user),
 ) -> dict[str, Any]:
@@ -2387,7 +2385,7 @@ def list_schemes(
     district = (profile.get("district") or "").strip()
     cache_key = (
         f"{q.lower()}|{category.lower()}|{state.casefold()}|{district.casefold()}|"
-        f"{page}|{page_size}|{sort}|{user['role']}"
+        f"{sort}|{user['role']}"
     )
     now = time.monotonic()
     cached = _scheme_cache.get(cache_key)
@@ -2420,7 +2418,7 @@ def list_schemes(
         where = f" WHERE {' AND '.join(conditions)}"
         with connect_db() as db:
             records = db.execute(
-                f"SELECT * FROM schemes{where} ORDER BY {ordering[sort]} LIMIT 500",
+                f"SELECT * FROM schemes{where} ORDER BY {ordering[sort]}",
                 params,
             ).fetchall()
         rows = [scheme_dict(record) for record in records]
@@ -2429,11 +2427,12 @@ def list_schemes(
     for scheme in rows:
         if not scheme_available_in_state(scheme, state, district):
             continue
-        enriched.append(assessed_scheme(scheme, profile))
+        assessed = assessed_scheme(scheme, profile)
+        if assessed["eligibility_status"] != "not_eligible":
+            enriched.append(assessed)
     total = len(enriched)
-    start = (page - 1) * page_size
     response.headers["Cache-Control"] = "private, no-store"
-    return {"items": enriched[start : start + page_size], "page": page, "page_size": page_size, "total": total}
+    return {"items": enriched, "total": total}
 
 
 @app.get("/api/v1/schemes/{scheme_id}")

@@ -1620,7 +1620,7 @@ function App() {
       const complete = [me.profile.age, me.profile.annual_income, me.profile.state].every(value => value !== null && value !== '')
       const tasks = [
         complete
-          ? request('/schemes?page=1&page_size=50&sort=featured', { cache: 'no-store' }, authToken)
+          ? request('/schemes?sort=featured', { cache: 'no-store' }, authToken)
           : Promise.resolve({ items: [] }),
       ]
       if (me.role === 'admin') {

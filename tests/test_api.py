@@ -397,6 +397,42 @@ class PahunchApiTests(unittest.TestCase):
         self.assertGreaterEqual(response.json()["total"], 1)
         self.assertTrue(ayushman["eligible"])
 
+    def test_explore_returns_all_plausible_schemes_without_page_size(self):
+        scheme_ids = [f"explore-unpaged-test-{index}" for index in range(60)]
+        with main.connect_db() as db:
+            db.executemany(
+                """INSERT INTO schemes
+                (id, name, department, category, summary, benefit, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'published')""",
+                [
+                    (
+                        scheme_id,
+                        f"Explore Unpaged Fixture {index}",
+                        "Test Department",
+                        "Education",
+                        "A published scheme for testing the full Explore results list.",
+                        "Test benefit",
+                    )
+                    for index, scheme_id in enumerate(scheme_ids)
+                ],
+            )
+        main._scheme_cache.clear()
+        try:
+            response = self.client.get(
+                "/api/v1/schemes?q=Explore+Unpaged+Fixture",
+                headers=self.headers,
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["total"], 60)
+            self.assertEqual(
+                {scheme["id"] for scheme in response.json()["items"]},
+                set(scheme_ids),
+            )
+        finally:
+            with main.connect_db() as db:
+                db.executemany("DELETE FROM schemes WHERE id = ?", [(scheme_id,) for scheme_id in scheme_ids])
+            main._scheme_cache.clear()
+
     def test_scheme_catalogue_is_limited_to_profile_state_and_national_schemes(self):
         with main.connect_db() as db:
             previous_profile = main.profile_for(
@@ -661,6 +697,11 @@ class PahunchApiTests(unittest.TestCase):
             self.assertEqual(partial["eligibility_matches"], ["age", "annual_income"])
             self.assertTrue(partial["potential_match"])
             self.assertFalse(conflicting["potential_match"])
+            explore = self.client.get(
+                "/api/v1/schemes?q=Match+Fixture",
+                headers=self.headers,
+            ).json()["items"]
+            self.assertEqual([item["id"] for item in explore], ["partial-match-test"])
         finally:
             with main.connect_db() as db:
                 db.execute(
