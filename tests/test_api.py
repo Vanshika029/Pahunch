@@ -710,6 +710,97 @@ class PahunchApiTests(unittest.TestCase):
                 )
             main._scheme_cache.clear()
 
+    def test_imported_dataset_criteria_personalize_matches_without_claiming_eligibility(self):
+        user = self.client.get("/api/v1/auth/me", headers=self.headers).json()
+        user_id = user["id"]
+        with main.connect_db() as db:
+            previous_profile = main.profile_for(user_id, db)
+            db.execute(
+                """INSERT INTO schemes
+                (id, name, department, category, summary, benefit, eligibility_criteria,
+                 eligibility_notes, catalog_source, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'dataset_import', 'published')""",
+                (
+                    "dataset-profile-match-test",
+                    "Dataset Profile Match Fixture",
+                    "Test Department",
+                    "Education",
+                    "A dataset scheme with clear applicant age and household income limits.",
+                    "Test benefit",
+                    "The applicant should be between 18 and 35 years of age. "
+                    "Annual household income should not exceed ₹5,00,000.",
+                    "Imported criteria are unverified.",
+                ),
+            )
+            db.execute(
+                """UPDATE profiles SET age = 24, annual_income = 240000, state = 'Punjab',
+                district = '', category = 'General', gender = 'male' WHERE user_id = ?""",
+                (user_id,),
+            )
+        main._scheme_cache.clear()
+        try:
+            first_profile = self.client.get(
+                "/api/v1/schemes?q=Dataset+Profile+Match+Fixture",
+                headers=self.headers,
+            )
+            self.assertEqual(first_profile.status_code, 200)
+            first_match = first_profile.json()["items"][0]
+            self.assertEqual(first_match["eligibility_status"], "possibly_eligible")
+            self.assertFalse(first_match["eligible"])
+            self.assertTrue(first_match["potential_match"])
+            self.assertEqual(first_match["eligibility_matches"], ["age", "annual_income"])
+
+            with main.connect_db() as db:
+                db.execute(
+                    "UPDATE profiles SET age = 42, annual_income = 700000 WHERE user_id = ?",
+                    (user_id,),
+                )
+            main._scheme_cache.clear()
+            second_profile = self.client.get(
+                "/api/v1/schemes?q=Dataset+Profile+Match+Fixture",
+                headers=self.headers,
+            )
+            self.assertEqual(second_profile.status_code, 200)
+            self.assertEqual(second_profile.json()["items"], [])
+        finally:
+            with main.connect_db() as db:
+                db.execute(
+                    """UPDATE profiles SET state = ?, district = ?, age = ?, annual_income = ?,
+                    category = ?, gender = ? WHERE user_id = ?""",
+                    (
+                        previous_profile["state"],
+                        previous_profile.get("district", ""),
+                        previous_profile["age"],
+                        previous_profile["annual_income"],
+                        previous_profile["category"],
+                        previous_profile["gender"],
+                        user_id,
+                    ),
+                )
+                db.execute("DELETE FROM schemes WHERE id = ?", ("dataset-profile-match-test",))
+            main._scheme_cache.clear()
+
+    def test_imported_criteria_parser_uses_only_clear_category_and_gender_rules(self):
+        inferred = main.inferred_dataset_profile_criteria(
+            {
+                "catalog_source": "dataset_import",
+                "eligibility_criteria": (
+                    "The applicant must be female and belong to SC/ST. "
+                    "Annual income exceeding ₹4,50,000 can qualify for a separate benefit."
+                ),
+            }
+        )
+        self.assertEqual(inferred["genders"], ["female"])
+        self.assertEqual(inferred["categories"], ["SC", "ST"])
+        self.assertNotIn("max_income", inferred)
+        income_limit = main.inferred_dataset_profile_criteria(
+            {
+                "catalog_source": "dataset_import",
+                "eligibility_criteria": "Annual income not more than ₹3,00,000.",
+            }
+        )
+        self.assertEqual(income_limit["max_income"], 300000)
+
 
     def test_national_catalog_is_seeded_idempotently_as_review_drafts(self):
         catalog = json.loads((main.BASE_DIR / "national_schemes.json").read_text(encoding="utf-8"))

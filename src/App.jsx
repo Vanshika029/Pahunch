@@ -1758,8 +1758,11 @@ function App() {
   const profileComplete = profileIsComplete(profile)
   const isAdmin = user?.role === 'admin'
   const profileMatches = schemes
-    .filter(scheme => scheme.eligible)
-    .sort((left, right) => (right.eligibility_matches?.length || 0) - (left.eligibility_matches?.length || 0))
+    .filter(scheme => scheme.eligible || scheme.potential_match)
+    .sort((left, right) =>
+      Number(right.eligible) - Number(left.eligible)
+      || (right.eligibility_matches?.length || 0) - (left.eligibility_matches?.length || 0),
+    )
   const pendingReviewCount = isAdmin
     ? adminSchemeStatusCounts.draft || 0
     : 0
@@ -1926,7 +1929,7 @@ function Overview({ schemes, onPage, onOpen, language = 'en' }) {
       </section>
       <section className="featured-section">
         <div className="section-heading">
-          <div><span className="eyebrow">{tr('BASED ON YOUR PROFILE', language)}</span><h2>{tr('Profile matches', language)}</h2><p>{tr('Your profile meets the criteria recorded for these schemes. Confirm current rules with the official department.', language)}</p></div>
+          <div><span className="eyebrow">{tr('BASED ON YOUR PROFILE', language)}</span><h2>{tr('Profile matches', language)}</h2><p>{tr('These schemes match some saved profile details; check their full requirements on the official website.', language)}</p></div>
           <button className="view-all-button" onClick={() => onPage('schemes')}>{tr('View all schemes', language)} <ArrowRight size={15} /></button>
         </div>
         {schemes.length ? (
@@ -1937,7 +1940,7 @@ function Overview({ schemes, onPage, onOpen, language = 'en' }) {
           <div className="empty-state">
             <CircleHelp size={28} />
             <h3>{tr('No profile matches yet', language)}</h3>
-            <p>{tr('No published scheme currently matches all the criteria recorded in your profile. Browse the directory and confirm requirements with the official department.', language)}</p>
+            <p>{tr('No published scheme matches the profile details that can be checked yet. Browse all schemes and confirm requirements on official websites.', language)}</p>
             <button className="text-button" onClick={() => onPage('schemes')}>{tr('View all schemes', language)} <ArrowRight size={15} /></button>
           </div>
         )}

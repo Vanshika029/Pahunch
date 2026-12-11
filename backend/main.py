@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 import hashlib
 import hmac
+from html import unescape
 import json
 import logging
 import os
@@ -1030,6 +1031,126 @@ def record_audit(actor_user_id: int | None, action_type: str, entity_type: str, 
         )
 
 
+def inferred_dataset_profile_criteria(scheme: dict[str, Any]) -> dict[str, Any]:
+    if scheme.get("catalog_source") != "dataset_import":
+        return {}
+
+    text = re.sub(r"<[^>]*>", " ", unescape(scheme.get("eligibility_criteria") or ""))
+    text = re.sub(r"\s+", " ", text)
+    inferred: dict[str, Any] = {}
+
+    age_ranges = re.findall(
+        r"\b(?:age(?:\s+of\s+(?:the\s+)?(?:applicant|beneficiary))?"
+        r"|(?:applicant|beneficiary|candidate|student)\s+age)"
+        r"\s*(?:(?:should|must|shall)\s+be\s+|is\s+)?(?:between|from)\s*(\d{1,2})"
+        r"\s*(?:and|to|-|–)\s*(\d{1,2})\s*years?\b"
+        r"|\b(?:applicant|beneficiary|candidate|student)\s+"
+        r"(?:(?:should|must|shall)\s+be\s+)?(?:aged?\s+)?between\s*(\d{1,2})"
+        r"\s*(?:and|to|-|–)\s*(\d{1,2})\s*years?\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    ranges = {
+        (int(first), int(second))
+        for match in age_ranges
+        for first, second in [(match[0] or match[2], match[1] or match[3])]
+        if first and second and int(first) <= int(second)
+    }
+    if len(ranges) == 1:
+        inferred["min_age"], inferred["max_age"] = next(iter(ranges))
+    else:
+        min_ages = {
+            int(value)
+            for value in re.findall(
+                r"\b(?:minimum\s+age(?:\s+of)?|age\s+(?:should|must|shall)\s+be\s+"
+                r"(?:at\s+least|above|over))\s*(\d{1,2})\s+years?"
+                r"(?:\s+of\s+age|\s+old)\b|\bat\s+least\s*(\d{1,2})\s+years?\s+of\s+age\b",
+                text,
+                flags=re.IGNORECASE,
+            )
+            for value in [value[0] or value[1]]
+            if value
+        }
+        max_ages = {
+            int(value)
+            for value in re.findall(
+                r"\b(?:maximum|max)\s+age(?:\s+of)?\s*[:\-]?\s*(\d{1,2})\s+years?"
+                r"(?:\s+of\s+age|\s+old)?\b|\bage\s+(?:should|must|shall)\s+be\s+"
+                r"(?:up\s+to|at\s+most|not\s+more\s+than)\s*(\d{1,2})\s+years?\b",
+                text,
+                flags=re.IGNORECASE,
+            )
+            for value in [value[0] or value[1]]
+            if value
+        }
+        if len(min_ages) == 1:
+            inferred["min_age"] = next(iter(min_ages))
+        if len(max_ages) == 1:
+            inferred["max_age"] = next(iter(max_ages))
+
+    income_matches = re.findall(
+        r"\b(?:annual|family|household|total)?\s*income\b[^.;\n]{0,120}?"
+        r"\b(?:must|should|shall)?\s*(not\s+exceed(?:ing)?|does\s+not\s+exceed|"
+        r"less\s+than|below|up\s+to|not\s+more\s+than|at\s+most)\s*"
+        r"(?:of\s*)?(?:₹|rs\.?|inr)?\s*([\d,]+)\s*(lakh|lakhs|crore|crores)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if len(income_matches) == 1 and not re.search(
+        r"\bincome\b[^.;\n]{0,120}\b(?:exceeding|above|greater\s+than|(?<!not\s)more\s+than)\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        relation, amount_text, unit = income_matches[0]
+        amount = int(amount_text.replace(",", ""))
+        if unit and unit.casefold().startswith("lakh"):
+            amount *= 100_000
+        elif unit and unit.casefold().startswith("crore"):
+            amount *= 10_000_000
+        if relation.casefold().startswith(("not exceed", "does not exceed", "less than", "below", "up to", "not more", "at most")):
+            inferred["max_income"] = amount
+
+    for clause in re.split(r"[.;\n]+", text):
+        lowered = clause.casefold()
+        if re.search(r"\b(?:not|except|other than|ineligible)\b", lowered):
+            continue
+        if not re.search(r"\b(?:belong(?:s|ing)?\s+to|member\s+of)\b", lowered):
+            continue
+        categories = inferred.setdefault("categories", [])
+        if re.search(r"\b(?:sc\s*/\s*st|scheduled\s+castes?\s+and\s+scheduled\s+tribes?)\b", lowered):
+            categories.extend(["SC", "ST"])
+        else:
+            if re.search(r"\b(?:sc|scheduled\s+castes?)\b", lowered):
+                categories.append("SC")
+            if re.search(r"\b(?:st|scheduled\s+tribes?)\b", lowered):
+                categories.append("ST")
+            if re.search(r"\b(?:obc|other\s+backward\s+classes?)\b", lowered):
+                categories.append("OBC")
+        if not categories:
+            inferred.pop("categories", None)
+    if "categories" in inferred:
+        inferred["categories"] = sorted(set(inferred["categories"]))
+
+    female_only = re.search(
+        r"\b(?:applicant|beneficiary|candidate|student)\s+"
+        r"(?:(?:should|must|shall)\s+be\s+)?(?:a\s+)?(?:woman|female|girl)\b"
+        r"|\bonly\s+(?:women|females|girls)\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    male_only = re.search(
+        r"\b(?:applicant|beneficiary|candidate|student)\s+"
+        r"(?:(?:should|must|shall)\s+be\s+)?(?:a\s+)?(?:man|male|boy)\b"
+        r"|\bonly\s+(?:men|males|boys)\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if bool(female_only) != bool(male_only):
+        inferred["genders"] = ["female" if female_only else "male"]
+
+    return inferred
+
+
 def eligibility_reasons(scheme: dict[str, Any], profile: dict[str, Any]) -> list[str]:
     reasons: list[str] = []
     if scheme["min_age"] is not None or scheme["max_age"] is not None:
@@ -1120,11 +1241,16 @@ def matched_eligibility_criteria(scheme: dict[str, Any], profile: dict[str, Any]
 
 
 def assessed_scheme(scheme: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
-    reasons = eligibility_reasons(scheme, profile)
+    criteria_scheme = {**scheme, **{
+        field: value
+        for field, value in inferred_dataset_profile_criteria(scheme).items()
+        if scheme.get(field) in (None, "", [])
+    }}
+    reasons = eligibility_reasons(criteria_scheme, profile)
     if scheme.get("eligibility_notes"):
         reasons.append(scheme["eligibility_notes"])
     has_profile_criteria = any(
-        scheme.get(field) not in (None, "", [])
+        criteria_scheme.get(field) not in (None, "", [])
         for field in (
             "min_age", "max_age", "min_income", "max_income", "states", "districts",
             "categories", "genders",
@@ -1132,8 +1258,8 @@ def assessed_scheme(scheme: dict[str, Any], profile: dict[str, Any]) -> dict[str
     )
     if not has_profile_criteria and not scheme.get("eligibility_notes"):
         reasons.append("Verified profile-based eligibility criteria are not available for this scheme.")
-    status = eligibility_status(scheme, profile)
-    matched_criteria = matched_eligibility_criteria(scheme, profile)
+    status = eligibility_status(criteria_scheme, profile)
+    matched_criteria = matched_eligibility_criteria(criteria_scheme, profile)
     return {
         **scheme,
         "eligible": status == "eligible",
